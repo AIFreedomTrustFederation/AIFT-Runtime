@@ -16,6 +16,7 @@ public final class SupervisedRuntime implements Gateway.Runtime {
     private final String edition;
     private final long readyTimeoutMs;
     private int inflight;
+    private long served;
     private long lastActivity = System.currentTimeMillis();
     private volatile boolean accepted;
     private volatile Double tps;
@@ -64,6 +65,7 @@ public final class SupervisedRuntime implements Gateway.Runtime {
         String why = ensureLoaded();
         if (why != null) return why;
         inflight++;
+        served++;
         lastActivity = System.currentTimeMillis();
         return null;
     }
@@ -83,6 +85,11 @@ public final class SupervisedRuntime implements Gateway.Runtime {
 
     public synchronized int inflight() {
         return inflight;
+    }
+
+    /** Model requests admitted since start (diagnostics). */
+    public synchronized long served() {
+        return served;
     }
 
     @Override

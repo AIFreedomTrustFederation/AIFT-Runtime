@@ -29,6 +29,14 @@ metadata, an emulator or device run in CI.
 bash runtime/android/aetherion-app/run-core-tests.sh   # plain JVM, no SDK or network needed
 ```
 
+Universal Desktop interoperability: `run-desktop-interop.sh <website checkout>` runs the website's
+own Phase II browser acceptance suite (real-gateway mode) against this app's Java gateway stack on
+127.0.0.1:8796 with the fake llama-server as the model. 2026-11-29 against website PR #69
+`05c3a29`: **48/48** (pairing with a refused wrong code, Ready only on health + acceptance,
+streaming and Stop, full reply, idle → Idle → reload on the next message, gateway-only access with
+8794/8080/18080 never contacted, revocation). This proves protocol and UI interoperability on a
+desktop JVM and Chrome, not on-device behaviour or inference quality.
+
 CI also checks the packaged runtime with `check-native-elf.py`: AArch64 PIE, `/system/bin/linker64`,
 only Android-provided libraries, and 16 KiB-aligned LOAD segments.
 
