@@ -112,7 +112,7 @@ class GatewayState:
             if rec["attempts"] > PAIR_MAX_ATTEMPTS:
                 self.pending.pop(pairing_id, None)
                 return None
-            if not hmac.compare_digest(rec["code"], str(code)):
+            if len(code) != 6 or not code.isascii() or not code.isdecimal() or not hmac.compare_digest(rec["code"], code):
                 return None
             self.pending.pop(pairing_id, None)
             self.sessions = {k: v for k, v in self.sessions.items() if v["expires"] > time.time()}
