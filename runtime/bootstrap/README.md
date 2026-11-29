@@ -53,3 +53,7 @@ geometry) + runtime overhead (measured on this device when available, else catal
 + reserve to fit in currently available memory. Thermal/battery state can only lower the selection.
 On Android, if nothing is launch-admissible now, the smallest compatible default is staged
 (`launch_admissible_now: false`) and `start`/`serve` re-check at launch time.
+
+### Sustained memory pressure and measured context
+
+When idle unloading is enabled, the watcher samples actual available RAM and unloads only the managed runtime after three consecutive samples below the OS reserve, and only when no request is in flight. Unknown measurements reset the streak. The next authorized request must pass both admission gates again. No legacy services are stopped. RSS high-water samples record the actual launch context and are not total device memory; one low sample cannot reduce the conservative overhead baseline or previously retained estimate. Android's 2048 MiB floor remains in force. Physical pressure/recovery and model generation remain pending.

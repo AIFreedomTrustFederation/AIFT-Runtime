@@ -130,14 +130,14 @@ class GatewayState:
             self.inflight = max(0, self.inflight - 1)
             self.last_activity = time.monotonic()
 
-    def maybe_unload(self, now: float | None = None) -> bool:
+    def maybe_unload(self, now: float | None = None, *, pressure: bool = False) -> bool:
         now = time.monotonic() if now is None else now
         with self.runtime_lock:
             if (self.runtime is None or not self.runtime.loaded or self.inflight or not self.idle_unload_seconds
-                    or now - self.last_activity < self.idle_unload_seconds):
+                    or (not pressure and now - self.last_activity < self.idle_unload_seconds)):
                 return False
             self.runtime.unload()
-            return True
+            return not self.runtime.loaded
 
     @property
     def idle(self) -> bool:

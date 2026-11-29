@@ -196,6 +196,15 @@ class ChooseTests(unittest.TestCase):
         d = self.choose(hw(16000, 12000, "standard"), edition="research")
         self.assertEqual(d["model"]["id"], "qwen2.5-3b-instruct-q4km-research")
 
+    def test_android_plan_respects_both_admission_gates(self):
+        d = self.choose(dict(hw(5628, 1667, "mobile"), os="android"))
+        self.assertEqual(d["model"]["id"], "qwen2.5-0.5b-instruct-q4km")
+        self.assertFalse(d["launch_admissible_now"])
+
+    def test_invalid_memory_fails_closed(self):
+        self.assertIsNone(self.choose(hw(5628, 6000, "mobile"))["model"])
+        self.assertIsNone(self.choose(hw(5628, True, "mobile"))["model"])
+
     def test_admission_at_start(self):
         q = next(m for m in self.doc["models"] if m["id"] == "qwen2.5-1.5b-instruct-q4km")
         slot = {"model_size": q["size"], "model_sha256": q["sha256"], "ctx_size": 2048, "resources": q["resources"]}
@@ -285,6 +294,24 @@ class IdleUnloadTests(unittest.TestCase):
         self.assertEqual(st.runtime_acquire(), (True, "ok"))  # reload on demand
         self.assertEqual(rt.loads, 1)
         self.assertFalse(st.idle)
+
+    def test_pressure_requires_consecutive_samples_and_no_inflight(self):
+        p = resources.IdlePressure()
+        low = {"total_mib": 5628, "available_mib": 200}
+        self.assertFalse(p.observe(low))
+        self.assertFalse(p.observe(low))
+        self.assertFalse(p.observe({"total_mib": 5628, "available_mib": None}))
+        self.assertFalse(p.observe(low))
+        self.assertFalse(p.observe(low))
+        self.assertTrue(p.observe(low))
+        rt = FakeRuntime()
+        st = self.state(rt)
+        st.runtime_acquire()
+        self.assertFalse(st.maybe_unload(pressure=True))
+        st.runtime_release()
+        self.assertTrue(st.maybe_unload(pressure=True))
+        self.assertEqual(rt.unloads, 1)
+        self.assertFalse(p.observe({"total_mib": 5628, "available_mib": 400}))
 
     def test_failed_reload_reports_reason(self):
         rt = FakeRuntime(ok=False)

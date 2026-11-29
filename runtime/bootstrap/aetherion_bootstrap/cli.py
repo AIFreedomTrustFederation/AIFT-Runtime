@@ -160,7 +160,8 @@ def cmd_install(args) -> int:
     result["activated"] = True
     result["rollback_available"] = bool(state.get("previous"))
     if args.verify:
-        _record_tps(layout, test, slot, ready.get("peak_rss_mib"))
+        _record_tps(layout, test, slot, ready.get("peak_rss_mib"),
+                    ready.get("launch_admission", {}).get("context"))
     _print(result)
     return 0
 
@@ -229,19 +230,28 @@ def cmd_start(args) -> int:
     res = _start_upstream(args, layout, cur)
     if res.get("ready") and not args.skip_selftest:
         res["self_test"] = service.self_test(args.upstream_port, layout.upstream_key.read_text().strip())
-        _record_tps(layout, res["self_test"], cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None)
+        _record_tps(layout, res["self_test"], cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None,
+                    res.get("launch_admission", {}).get("context"))
     _print(res)
     return 0 if res.get("ready") else 5
 
 
-def _record_tps(layout, test, slot=None, peak_rss=None):
+def _record_tps(layout, test, slot=None, peak_rss=None, actual_context=None):
     if test.get("passed") and test.get("predicted_per_second"):
         state = install.read_state(layout)
         state["measured"] = {"predicted_per_second": test["predicted_per_second"]}
-        if slot and peak_rss:
+        if slot and type(peak_rss) is int and peak_rss > 0 and type(actual_context) is int and actual_context > 0:
             model = {"size": slot["model_size"], "resources": slot.get("resources") or {}}
             over = state.setdefault("measured_overhead_mib", {})
-            over[slot["model_sha256"]] = resources.measured_overhead(peak_rss, model, slot.get("ctx_size", 2048))
+            digest = slot["model_sha256"]
+            sample = resources.measured_overhead(peak_rss, model, actual_context)
+            # A low RSS sample can omit mapped weights/swapped pages. Never
+            # reduce the existing estimate based on one such observation.
+            baseline = resources.estimate(model, actual_context)["overhead_mib"]
+            over[digest] = max(over.get(digest, 0), baseline, sample)
+            state["last_memory_sample"] = {"model_sha256": digest, "peak_rss_mib": peak_rss,
+                                           "actual_context": actual_context, "overhead_mib": sample,
+                                           "kind": "process_high_water_rss_not_total_device_memory"}
         install.write_state(layout, state)
 
 
@@ -310,7 +320,8 @@ class _ManagedRuntime:
         if not res.get("ready"):
             return res
         test = service.self_test(self.args.upstream_port, self.layout.upstream_key.read_text().strip())
-        _record_tps(self.layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None)
+        _record_tps(self.layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None,
+                    res.get("launch_admission", {}).get("context"))
         if not test.get("passed"):
             service.stop(self.layout.run / "llama-server.pid")
             return {"ready": False, "reason": "self-test failed after reload"}
@@ -325,11 +336,11 @@ class _ManagedRuntime:
         self.loaded = False
 
 
-def _idle_watch(gw) -> None:
-    import time as _time
-    while True:
-        _time.sleep(max(1.0, min(15.0, gw.idle_unload_seconds / 4)))
-        gw.maybe_unload()
+def _idle_watch(gw, stop_event) -> None:
+    pressure = resources.IdlePressure()
+    while not stop_event.wait(max(1.0, min(15.0, gw.idle_unload_seconds / 4))):
+        low = pressure.observe(hardware.memory())
+        gw.maybe_unload(pressure=low)
 
 
 def cmd_serve(args) -> int:
@@ -342,7 +353,8 @@ def cmd_serve(args) -> int:
         return 5
     key = layout.upstream_key.read_text().strip()
     test = service.self_test(args.upstream_port, key) if not args.skip_selftest else {}
-    _record_tps(layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None)
+    _record_tps(layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None,
+                res.get("launch_admission", {}).get("context"))
     gw = GatewayState(port=args.gateway_port, upstream_port=args.upstream_port, upstream_key=key,
                       owner_token=install.write_secret(layout.gateway_token),
                       allowed_origins=_origins(args, layout),
@@ -361,12 +373,18 @@ def cmd_serve(args) -> int:
     if idle_minutes > 0:
         gw.runtime = _ManagedRuntime(args, layout)
         gw.idle_unload_seconds = idle_minutes * 60
-        threading.Thread(target=_idle_watch, args=(gw,), daemon=True).start()
-    server = serve(gw)
+    stop_event = threading.Event()
+    try:
+        server = serve(gw)
+    except Exception:
+        service.stop(layout.run / "llama-server.pid")
+        raise
+    watcher = None
+    if gw.runtime is not None:
+        watcher = threading.Thread(target=_idle_watch, args=(gw, stop_event), daemon=True)
+        watcher.start()
     print(json.dumps({"event": "serving", "gateway": f"http://127.0.0.1:{gw.port}", "upstream_port": args.upstream_port,
                       "allowed_origins": sorted(gw.allowed), "self_test": test}), flush=True)
-    stop_event = threading.Event()
-
     def _shutdown(*_):
         stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -376,6 +394,10 @@ def cmd_serve(args) -> int:
     try:
         server.serve_forever()
     finally:
+        stop_event.set()
+        if watcher is not None:
+            watcher.join(timeout=20)
+        server.server_close()
         service.stop(layout.run / "llama-server.pid")
     return 0
 

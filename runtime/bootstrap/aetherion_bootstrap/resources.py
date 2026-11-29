@@ -196,8 +196,8 @@ def check(model: dict, hw: dict, profile: str, requested_ctx: int | None, measur
     why = static_check(model, hw, profile)
     if why:
         return None, why
-    if avail is None:
-        return None, "available RAM unknown: failing closed"
+    if type(total) is not int or type(avail) is not int or not 0 <= avail <= total or total <= 0:
+        return None, "available RAM unknown or invalid: failing closed"
     options = _ctx_options(model, requested_ctx)
     if not options:
         return None, f"requested context {requested_ctx} exceeds the model maximum"
@@ -256,6 +256,11 @@ def choose(doc: dict, hw: dict, edition: str, *, model_id: str | None = None, re
         if est is None:
             decision["rejected"].append({"id": m["id"], "reason": why})
             continue
+        if hw.get("os") == "android":
+            admission = manifest.launch_admission(dict(m, context_default=est["ctx_size"]), hw)
+            if not admission["allowed"]:
+                decision["rejected"].append({"id": m["id"], "reason": admission["reason"]})
+                continue
         decision["model"], decision["estimate"] = m, est
         decision["launch_admissible_now"] = True
         break
@@ -281,13 +286,25 @@ def admit(slot: dict, hw: dict, measured: dict | None) -> tuple[bool, str, dict]
     total = (hw.get("memory") or {}).get("total_mib")
     avail = (hw.get("memory") or {}).get("available_mib")
     est = estimate(model, slot.get("ctx_size", 2048), (measured or {}).get(slot["model_sha256"]))
-    if avail is None:
-        return False, "available RAM unknown: failing closed", est
+    if type(total) is not int or type(avail) is not int or not 0 <= avail <= total or total <= 0:
+        return False, "available RAM unknown or invalid: failing closed", est
     budget = avail - reserve_mib(total)
     if est["required_mib"] > budget:
         return False, (f"insufficient memory headroom: need ~{est['required_mib']} MiB, "
                        f"available {avail} MiB minus reserve {reserve_mib(total)}"), est
     return True, "admitted", est
+
+
+class IdlePressure:
+    """Three consecutive known low-memory samples; unknown resets the streak."""
+    def __init__(self):
+        self.streak = 0
+
+    def observe(self, mem: dict) -> bool:
+        total, avail = mem.get("total_mib"), mem.get("available_mib")
+        valid = (type(total) is int and type(avail) is int and total > 0 and 0 <= avail <= total)
+        self.streak = min(3, self.streak + 1) if valid and avail < reserve_mib(total) else 0
+        return self.streak >= 3
 
 
 def peak_rss_mib(pid: int) -> int | None:
