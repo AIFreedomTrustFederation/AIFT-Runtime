@@ -13,6 +13,18 @@ REPOS = ("AI-Freedom-Trust", "AIFT-Genesis", "AIFT-OS", "AIFT-Runtime",
 SCHEMA = "aift.federation.public-evidence.v1"
 SHA = re.compile(r"^[a-f0-9]{40}$")
 MAX_BYTES = 2 * 1024 * 1024
+# Unauthenticated GitHub REST: 60 requests/hour per IP. A refresh makes up to 3 requests for each of
+# the 7 repositories (21), so a 30-minute cache keeps continuous use at <= 42 requests per hour.
+DEFAULT_TTL = 1800
+_CAUGHT = (OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
+
+
+class RateLimited(ValueError):
+    """GitHub refused the request because the per-IP quota is used up (403/429, remaining 0)."""
+
+    def __init__(self, reset_epoch):
+        super().__init__("GitHub rate limit reached")
+        self.reset_epoch = reset_epoch
 
 
 def fetch(path):
@@ -23,12 +35,18 @@ def fetch(path):
                      "Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28"})
         response = conn.getresponse()
+        if response.status in (403, 429) and response.getheader("x-ratelimit-remaining") == "0":
+            reset = response.getheader("x-ratelimit-reset") or ""
+            raise RateLimited(int(reset) if reset.isdigit() else None)
         if response.status != 200:
             raise ValueError("GitHub HTTP " + str(response.status))
         data = response.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ValueError("GitHub response exceeds limit")
-        return json.loads(data)
+        try:
+            return json.loads(data)
+        except RecursionError:  # deeply nested JSON: a bounded refusal, never a crash
+            raise ValueError("GitHub response nested too deeply") from None
     finally:
         conn.close()
 
@@ -40,12 +58,21 @@ def repository_evidence(repo, get=fetch):
     url = f"https://github.com/{ORG}/{repo}"
     row = {"repository": repo, "source": url, "main_sha": None,
            "pull_requests": None, "workflow_runs": None, "errors": []}
+
+    def limited(exc):
+        row["rate_limited_until"] = exc.reset_epoch
+        when = (datetime.fromtimestamp(exc.reset_epoch, timezone.utc).isoformat() if exc.reset_epoch else "unknown")
+        row["errors"].append(f"GitHub rate limit reached (unauthenticated: 60 requests/hour per IP); resets {when}")
+
     try:
         sha = get(base + "/branches/main")["commit"]["sha"]
         if not isinstance(sha, str) or not SHA.fullmatch(sha):
             raise ValueError("invalid commit")
         row["main_sha"] = sha
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+    except RateLimited as exc:
+        limited(exc)
+        return row
+    except _CAUGHT:
         row["errors"].append("main unavailable")
     try:
         prs = get(base + "/pulls?state=open&base=main&per_page=100")
@@ -55,7 +82,10 @@ def repository_evidence(repo, get=fetch):
         if any(type(n) is not int or n <= 0 for n in nums):
             raise ValueError("invalid pull number")
         row["pull_requests"] = {"numbers": nums, "possibly_truncated": len(nums) == 100}
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+    except RateLimited as exc:
+        limited(exc)
+        return row
+    except _CAUGHT:
         row["errors"].append("pull requests unavailable")
     if row["main_sha"]:
         try:
@@ -79,23 +109,29 @@ def repository_evidence(repo, get=fetch):
                     raise ValueError("unknown conclusion")
                 safe.append({"id": run["id"], "status": status, "conclusion": conclusion})
             row["workflow_runs"] = {"runs": safe, "total": total, "truncated": total > len(safe)}
-        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        except RateLimited as exc:
+            limited(exc)
+        except _CAUGHT:
             row["errors"].append("exact-main workflow runs unavailable")
     return row
 
 
 class PublicEvidence:
     """One refresh at a time; short-lived cache limits API use. No disk persistence."""
-    def __init__(self, get=fetch, ttl=300):
+    def __init__(self, get=fetch, ttl=DEFAULT_TTL, clock=time.monotonic, wall=time.time):
         self.get = get
         self.ttl = ttl
         self.lock = threading.Lock()
+        self.clock, self.wall = clock, wall
         self.snapshot = None
         self.when = 0
+        self.hold_until = 0.0  # wall-clock epoch: no GitHub requests before the rate-limit reset
 
     def report(self):
         with self.lock:
-            if self.snapshot is not None and time.monotonic() - self.when < self.ttl:
+            fresh = self.clock() - self.when < self.ttl
+            held = self.wall() < self.hold_until
+            if self.snapshot is not None and (fresh or held):
                 return {**self.snapshot, "cached": True}
             with ThreadPoolExecutor(max_workers=7) as pool:
                 rows = list(pool.map(lambda repo: repository_evidence(repo, self.get), REPOS))
@@ -104,5 +140,10 @@ class PublicEvidence:
                              "repositories": rows, "cached": False,
                              "limitations": ["No private repositories, deployment or device acceptance.",
                                              "Workflow runs are observations, not required-check or release approval."]}
-            self.when = time.monotonic()
+            resets = [r["rate_limited_until"] for r in rows if r.get("rate_limited_until")]
+            if any("rate_limited_until" in r for r in rows):
+                # Back off until GitHub's reset (or one cache period if it did not say when).
+                self.hold_until = max(resets) if resets else self.wall() + self.ttl
+                self.snapshot["rate_limited_until"] = int(self.hold_until)
+            self.when = self.clock()
             return self.snapshot
