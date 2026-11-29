@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -121,8 +122,12 @@ def cmd_install(args) -> int:
     layout.ensure()
     archive = layout.runtimes / f"{rt['sha256']}.{rt['format']}"
     ev_rt = download.fetch(rt["urls"], archive, rt["sha256"], rt["size"])
-    rt_dir = layout.runtimes / f"{doc['version']}-{rt['target']}"
+    # Never extract over a current/previous slot, even for an unchanged runtime archive.
+    # Keep failed candidates for inspection; the active pointer is changed only after verification.
+    stage = Path(tempfile.mkdtemp(prefix="candidate-", dir=layout.runtimes))
+    rt_dir = stage / "runtime"
     binary = install.unpack_runtime(archive, rt["format"], rt_dir, rt["entrypoint"])
+    binary_sha256 = download.sha256_file(binary)
     model_path = layout.model_path(model["sha256"])
     ev_model = download.fetch(model["urls"], model_path, model["sha256"], model["size"],
                               progress=_progress if sys.stderr.isatty() else None)
@@ -132,7 +137,7 @@ def cmd_install(args) -> int:
     slot = {"edition": args.edition, "license_id": model["record"]["license"]["id"],
             "license_file": legal["license"], "notice_file": legal["notice"],
             "research_acknowledged_at": int(__import__("time").time()) if args.edition == "research" else None,"manifest_version": doc["version"], "runtime_target": rt["target"], "runtime_sha256": rt["sha256"],
-            "runtime_bin": str(binary), "model_id": model["id"], "model_sha256": model["sha256"],
+            "runtime_bin": str(binary), "runtime_binary_sha256": binary_sha256, "model_id": model["id"], "model_sha256": model["sha256"],
             "model_size": model["size"], "model_path": str(model_path),
             "ctx_size": args._decision["estimate"]["ctx_size"], "resources": model.get("resources"),
             "min_ram_mib": model["min_hardware"]["ram_mib"],
@@ -278,6 +283,10 @@ def slot_health(slot: dict | None) -> dict:
         problems.append(f"runtime binary missing: {binary}")
     elif not os.access(binary, os.X_OK):
         problems.append(f"runtime binary not executable: {binary}")
+    elif not slot.get("runtime_binary_sha256"):
+        problems.append("runtime binary digest not recorded; reinstall with verification")
+    elif download.sha256_file(binary) != slot["runtime_binary_sha256"]:
+        problems.append("runtime binary bytes do not match the recorded SHA-256")
     lic = slot.get("license_file")
     if lic and not Path(lic).is_file():
         problems.append(f"licence file missing: {lic}")
@@ -338,7 +347,8 @@ def cmd_update(args) -> int:
         print("Nothing is installed yet; use `install`.", file=sys.stderr)
         return 3
     doc, hw, rt, model = _plan(args, layout)
-    if rt and model and model["sha256"] == cur.get("model_sha256") and rt["sha256"] == cur.get("runtime_sha256"):
+    if (rt and model and model["sha256"] == cur.get("model_sha256")
+            and rt["sha256"] == cur.get("runtime_sha256") and slot_health(cur)["ok"]):
         _print({"update": "up-to-date", "model": model["id"], "model_sha256": model["sha256"],
                 "runtime_sha256": rt["sha256"], "manifest_version": doc["version"]})
         return 0
