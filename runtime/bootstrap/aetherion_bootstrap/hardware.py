@@ -66,14 +66,52 @@ def parse_meminfo(text: str) -> dict:
     avail = values.get("MemAvailable", values.get("MemFree"))
     return {
         "total_mib": total // MIB if total else None,
-        "available_mib": avail // MIB if avail else None,
+        "available_mib": avail // MIB if avail is not None else None,
     }
 
 
+def parse_free_kib(text: str) -> dict:
+    """Parse the explicit KiB output of free -k; never count swap as RAM."""
+    unknown = {"total_mib": None, "available_mib": None}
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    for i, fields in enumerate(lines):
+        if not fields or fields[0] != "Mem:" or i == 0:
+            continue
+        header = lines[i - 1]
+        try:
+            total = int(fields[header.index("total") + 1])
+            available = int(fields[header.index("available") + 1])
+        except (ValueError, IndexError):
+            return unknown
+        if total <= 0 or not 0 <= available <= total:
+            return unknown
+        return {"total_mib": total // 1024, "available_mib": available // 1024}
+    return unknown
+
+
 def memory() -> dict:
+    if sys.platform.startswith(("linux", "android")) or is_android():
+        try:
+            mem = parse_meminfo(Path("/proc/meminfo").read_text())
+            if mem["total_mib"] is not None and mem["total_mib"] > 0 and mem["available_mib"] is not None:
+                return mem
+        except (OSError, ValueError):
+            mem = {"total_mib": None, "available_mib": None}
+        # Android Python 3.13 reports sys.platform == "android", and some
+        # Android environments restrict direct reads of /proc/meminfo.
+        # Use the device's free command if present; fail closed if unknown.
+        try:
+            binary = shutil.which("free")
+            if binary:
+                out = subprocess.run([binary, "-k"], capture_output=True, text=True,
+                                     timeout=5, check=True, env={**os.environ, "LC_ALL": "C"})
+                fallback = parse_free_kib(out.stdout)
+                if fallback["total_mib"] is not None:
+                    return fallback
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return mem
     try:
-        if sys.platform.startswith("linux"):
-            return parse_meminfo(Path("/proc/meminfo").read_text())
         if sys.platform == "darwin":
             out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5)
             total = int(out.stdout.strip())
