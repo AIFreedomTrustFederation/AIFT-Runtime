@@ -446,63 +446,63 @@ public final class Gateway {
 
         private void relay(String method, String path, byte[] payload, boolean stream, int maxTokens) throws IOException {
             double[] t = timeouts(rt.tokensPerSecond(), maxTokens);
-            HttpURLConnection up;
-            int status;
+            HttpURLConnection up = null;
             try {
-                up = (HttpURLConnection) new URL("http://127.0.0.1:" + rt.upstreamPort() + path).openConnection();
-                up.setRequestMethod(method);
-                up.setInstanceFollowRedirects(false);
-                up.setConnectTimeout(5000);
-                up.setReadTimeout((int) (t[0] * 1000));
-                up.setRequestProperty("Authorization", "Bearer " + rt.upstreamKey());
-                if (payload != null) {
-                    up.setDoOutput(true);
-                    up.setRequestProperty("Content-Type", "application/json");
-                    up.setFixedLengthStreamingMode(payload.length);
-                    try (OutputStream o = up.getOutputStream()) {
-                        o.write(payload);
+                int status;
+                try {
+                    up = (HttpURLConnection) new URL("http://127.0.0.1:" + rt.upstreamPort() + path).openConnection();
+                    up.setRequestMethod(method);
+                    up.setInstanceFollowRedirects(false);
+                    up.setConnectTimeout(5000);
+                    up.setReadTimeout((int) (t[0] * 1000));
+                    up.setRequestProperty("Authorization", "Bearer " + rt.upstreamKey());
+                    if (payload != null) {
+                        up.setDoOutput(true);
+                        up.setRequestProperty("Content-Type", "application/json");
+                        up.setFixedLengthStreamingMode(payload.length);
+                        try (OutputStream o = up.getOutputStream()) {
+                            o.write(payload);
+                        }
                     }
-                }
-                status = up.getResponseCode();
-            } catch (IOException e) {
-                send(504, err("aetherion runtime did not respond in time", "runtime_timeout"), null);
-                return;
-            }
-            InputStream body = status >= 400 ? up.getErrorStream() : up.getInputStream();
-            try {
-                if (!stream || status != 200) {
-                    byte[] data = readAll(body, 16 << 20);
-                    Map<String, String> ct = new LinkedHashMap<>();
-                    ct.put("Content-Type", "application/json");
-                    head(status, data.length, ct);
-                    out.write(data);
-                    out.flush();
+                    status = up.getResponseCode();
+                } catch (IOException e) {
+                    send(504, err("aetherion runtime did not respond in time", "runtime_timeout"), null);
                     return;
                 }
-                Map<String, String> ev = new LinkedHashMap<>();
-                ev.put("Content-Type", "text/event-stream");
-                head(200, -1, ev);
-                long deadline = System.nanoTime() + (long) (t[2] * 1e9);
-                boolean first = true;
-                byte[] buf = new byte[8192];
-                int n;
-                while (System.nanoTime() < deadline && (n = body.read(buf)) > 0) {
-                    if (first) {
-                        up.setReadTimeout((int) (t[1] * 1000)); // applies to later reads on Android/JDK sockets
-                        first = false;
-                    }
-                    try {
-                        out.write(buf, 0, n);
+                try (InputStream body = status >= 400 ? up.getErrorStream() : up.getInputStream()) {
+                    if (!stream || status != 200) {
+                        byte[] data = readAll(body, 16 << 20);
+                        Map<String, String> ct = new LinkedHashMap<>();
+                        ct.put("Content-Type", "application/json");
+                        head(status, data.length, ct);
+                        out.write(data);
                         out.flush();
-                    } catch (SocketException e) {
-                        return; // browser cancelled: disconnecting upstream stops generation
+                        return;
                     }
+                    Map<String, String> ev = new LinkedHashMap<>();
+                    ev.put("Content-Type", "text/event-stream");
+                    head(200, -1, ev);
+                    long deadline = System.nanoTime() + (long) (t[2] * 1e9);
+                    boolean first = true;
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while (System.nanoTime() < deadline && (n = body.read(buf)) > 0) {
+                        if (first) {
+                            up.setReadTimeout((int) (t[1] * 1000)); // applies to later reads on Android/JDK sockets
+                            first = false;
+                        }
+                        try {
+                            out.write(buf, 0, n);
+                            out.flush();
+                        } catch (SocketException e) {
+                            return; // browser cancelled: disconnecting upstream stops generation
+                        }
+                    }
+                } catch (SocketTimeoutException e) {
+                    // truncated: the client sees no [DONE] and reports an interrupted reply (SPEC §8.7)
                 }
-            } catch (SocketTimeoutException e) {
-                // truncated: the client sees no [DONE] and reports an interrupted reply (SPEC §8.7)
             } finally {
-                if (body != null) body.close();
-                up.disconnect();
+                if (up != null) up.disconnect();
             }
         }
 
