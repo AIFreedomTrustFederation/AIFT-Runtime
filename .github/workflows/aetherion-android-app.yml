@@ -131,19 +131,23 @@ jobs:
 
       - name: Verify the APKs
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          trap 'echo "::error::APK verification failed at line $LINENO: $BASH_COMMAND" >&2' ERR
           bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
           rel="$(find "$APP/build/outputs/apk/release" -name '*-release-unsigned.apk' | head -1)"
           dbg="$(find "$APP/build/outputs/apk/debug" -name '*-debug.apk' | head -1)"
           test -f "$rel" && test -f "$dbg"
-          badge() { "$bt/aapt2" dump badging "$1"; }
+          # Dump once and match the captured text: piping into `grep -q` lets grep exit on the first
+          # match, so aapt2 can die of SIGPIPE (141) and fail the step under pipefail with no message.
+          rel_badge="$("$bt/aapt2" dump badging "$rel")"
+          dbg_badge="$("$bt/aapt2" dump badging "$dbg")"
           app_id="$(sed -n 's/^aetherion.applicationId=//p' "$APP/gradle.properties")"
           [[ "$app_id" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]]
           export APP_ID="$app_id" # consumed by the evidence writer in this same step
-          badge "$rel" | grep -q "^package: name='$app_id' "
-          badge "$dbg" | grep -q "^package: name='$app_id.test' "
-          badge "$rel" | grep -q "^minSdkVersion:'28'"
-          badge "$rel" | grep -q "^targetSdkVersion:'35'"
+          grep -q "^package: name='$app_id' " <<<"$rel_badge"
+          grep -q "^package: name='$app_id.test' " <<<"$dbg_badge"
+          grep -q "^minSdkVersion:'28'" <<<"$rel_badge"
+          grep -q "^targetSdkVersion:'35'" <<<"$rel_badge"
           # Release is unsigned (signed offline by the owner); 16 KiB alignment for Android 15+.
           if "$bt/apksigner" verify "$rel" >/dev/null 2>&1; then echo "release APK unexpectedly signed" >&2; exit 1; fi
           "$bt/zipalign" -c -P 16 -v 4 "$rel" >/dev/null
@@ -156,7 +160,7 @@ jobs:
           done
           # Test-only signature: the runner's throwaway debug certificate, verified by fingerprint.
           certs="$("$bt/apksigner" verify --print-certs "$dbg")"
-          printf '%s\n' "$certs" | grep -Eq "^Signer #1 certificate DN: .*CN=Android Debug"
+          grep -Eq "^Signer #1 certificate DN: .*CN=Android Debug" <<<"$certs"
           fp="$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
           ANDROID_HOME="$ANDROID_HOME" runtime/android/signing/verify-apk.sh "$dbg" "$fp"
           mkdir -p "$RUNNER_TEMP/apk"
