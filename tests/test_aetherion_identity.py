@@ -1,0 +1,197 @@
+"""Model-agnostic identity + Fibonacci memory journal (aift.memory.fibonacci.v1 first slice)."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "runtime" / "bootstrap"))
+
+from aetherion_bootstrap import cli, gateway, identity, install  # noqa: E402
+
+
+class IdentityTests(unittest.TestCase):
+    def test_identity_created_once_and_model_free(self):
+        home = Path(tempfile.mkdtemp())
+        a = identity.IdentityLayer(home)
+        self.assertEqual(a.identity["schema"], identity.SCHEMA_IDENTITY)
+        self.assertTrue(a.identity["charter"].startswith("You are Aetherion"))
+        self.assertFalse(any("model" in k and k != "memory_contract" for k in a.identity))
+        doc = json.loads((home / "identity" / "identity.json").read_text())
+        doc["charter"] = "You are Aetherion (owner-edited)."
+        (home / "identity" / "identity.json").write_text(json.dumps(doc))
+        self.assertEqual(identity.IdentityLayer(home).identity["charter"], "You are Aetherion (owner-edited).")
+
+    def test_prepare_adds_identity_only_when_no_system_message(self):
+        layer = identity.IdentityLayer(Path(tempfile.mkdtemp()))
+        out = layer.prepare({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(out["messages"][0]["role"], "system")
+        mine = {"messages": [{"role": "system", "content": "caller"}, {"role": "user", "content": "hi"}]}
+        self.assertEqual(layer.prepare(mine), mine)
+        off = identity.IdentityLayer(Path(tempfile.mkdtemp()), inject=False)
+        self.assertEqual(len(off.prepare({"messages": [{"role": "user", "content": "x"}]})["messages"]), 1)
+
+
+class MemoryTests(unittest.TestCase):
+    def test_journal_off_by_default(self):
+        layer = identity.IdentityLayer(Path(tempfile.mkdtemp()))
+        self.assertIsNone(layer.append(None, "user", "hello"))
+        self.assertEqual(layer.scopes(), [])
+
+    def test_hash_chain_fibonacci_branches_and_tamper_detection(self):
+        home = Path(tempfile.mkdtemp())
+        model = {"model_id": "m1", "model_sha256": "a" * 64, "edition": "community"}
+        layer = identity.IdentityLayer(home, journal=True, model_info=lambda: model)
+        for i in range(14):
+            layer.append(None, "user" if i % 2 == 0 else "assistant", f"turn {i}")
+        self.assertEqual(layer.verify(None), {"ok": True, "records": 14, "head": layer.records(None)[-1]["hash"]})
+        branches = json.loads((home / "memory" / "local-owner" / "branches.json").read_text())
+        self.assertEqual([b["turns"] for b in branches["boundaries"]], [1, 2, 3, 5, 8, 13])
+        self.assertTrue(all(b["status"] == "unsummarized" for b in branches["boundaries"]))
+        roots = home / "memory" / "local-owner" / "roots.jsonl"
+        lines = roots.read_text().splitlines()
+        rec = json.loads(lines[4])
+        rec["content"] = "rewritten history"
+        lines[4] = json.dumps(rec, sort_keys=True)
+        roots.write_text("\n".join(lines) + "\n")
+        self.assertEqual(layer.verify(None)["broken_at"], 5)
+
+    def test_memory_survives_model_swap_and_records_provenance(self):
+        home = Path(tempfile.mkdtemp())
+        layout = install.Layout(home)
+        layout.ensure()
+        current = {"model_id": "qwen2.5-1.5b-instruct-q4km", "model_sha256": "1" * 64, "edition": "community"}
+        layer = identity.IdentityLayer(home, journal=True, model_info=lambda: current)
+        layer.append(None, "user", "remember: the garden is on the east side")
+        install.activate(layout, dict(current))
+        current = {"model_id": "olmo-2-0425-1b-instruct-q4km", "model_sha256": "2" * 64, "edition": "community"}
+        install.activate(layout, dict(current))   # model switch
+        install.rollback(layout)                  # and a rollback
+        again = identity.IdentityLayer(home, journal=True, model_info=lambda: current)
+        again.append(None, "user", "what side is the garden on?")
+        recs = again.records(None)
+        self.assertEqual(recs[0]["content"], "remember: the garden is on the east side")
+        self.assertEqual([r["model"]["id"] for r in recs], ["qwen2.5-1.5b-instruct-q4km", "olmo-2-0425-1b-instruct-q4km"])
+        self.assertTrue(again.verify(None)["ok"])
+        self.assertEqual(again.identity, layer.identity)
+
+    def test_trust_domains_are_separate(self):
+        layer = identity.IdentityLayer(Path(tempfile.mkdtemp()), journal=True)
+        layer.append("https://aifreedomtrust.com", "user", "a")
+        layer.append("https://feat-x.aifreedomtrust.pages.dev", "user", "b")
+        layer.append(None, "user", "c")
+        self.assertEqual(len(layer.scopes()), 3)
+        self.assertEqual([r["content"] for r in layer.records("https://aifreedomtrust.com")], ["a"])
+        self.assertNotEqual(identity.scope_for("https://a.example"), identity.scope_for("https://a_example"))
+
+    def test_budget_weights_and_minimums(self):
+        b = identity.budget(8888)
+        # 34:21:13:21:8 of 97 parts
+        self.assertEqual((b["recent"], b["retrieved"], b["summaries"], b["output"], b["system"]),
+                         (3115, 1924, 1191, 1924, 733))
+        small = identity.budget(256)
+        self.assertGreaterEqual(small["system"], 64)
+        self.assertGreaterEqual(small["output"], 128)
+        self.assertLessEqual(sum(small[k] for k in identity.BUDGET_WEIGHTS), 256)
+        with self.assertRaises(ValueError):
+            identity.budget(100)
+        self.assertEqual(identity.fibonacci_boundaries(21), [1, 2, 3, 5, 8, 13, 21])
+
+    def test_cli_memory_verify(self):
+        home = Path(tempfile.mkdtemp())
+        layer = identity.IdentityLayer(home, journal=True)
+        layer.append(None, "user", "x")
+        self.assertEqual(cli.main(["--home", str(home), "memory", "verify"]), 0)
+        roots = home / "memory" / "local-owner" / "roots.jsonl"
+        roots.write_text(roots.read_text().replace('"x"', '"y"'))
+        self.assertEqual(cli.main(["--home", str(home), "memory", "verify"]), 8)
+
+
+class GatewayIntegrationTests(unittest.TestCase):
+    """Real gateway + fake loopback upstream: identity injection and consent-gated journaling."""
+
+    def setUp(self):
+        self.seen = []
+        outer = self
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.seen.append(body)
+                if body.get("stream"):
+                    data = (b'data: {"choices":[{"delta":{"content":"Can"}}]}\n\n'
+                            b'data: {"choices":[{"delta":{"content":"berra"}}]}\n\ndata: [DONE]\n\n')
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                data = json.dumps({"choices": [{"message": {"role": "assistant", "content": "Canberra"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.up = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=self.up.serve_forever, daemon=True).start()
+        self.addCleanup(self.up.server_close)
+        self.addCleanup(self.up.shutdown)
+
+    def gw(self, layer):
+        st = gateway.GatewayState(port=0, upstream_port=self.up.server_address[1], upstream_key="k",
+                                  owner_token="owner", allowed_origins=["https://aifreedomtrust.com"], identity=layer)
+        srv = gateway.serve(st)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return st
+
+    def chat(self, st, body):
+        data = json.dumps(body).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", st.port, timeout=5)
+        conn.request("POST", "/v1/chat/completions", body=data,
+                     headers={"Host": f"127.0.0.1:{st.port}", "Authorization": "Bearer owner",
+                              "Content-Type": "application/json", "Content-Length": str(len(data))})
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+
+    def test_identity_injected_and_journal_off(self):
+        home = Path(tempfile.mkdtemp())
+        st = self.gw(identity.IdentityLayer(home))
+        status, _ = self.chat(st, {"messages": [{"role": "user", "content": "Capital of Australia?"}], "max_tokens": 4})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.seen[-1]["messages"][0]["role"], "system")
+        self.assertIn("Aetherion", self.seen[-1]["messages"][0]["content"])
+        self.assertFalse((home / "memory").exists())
+
+    def test_journal_with_consent_json_and_stream(self):
+        home = Path(tempfile.mkdtemp())
+        layer = identity.IdentityLayer(home, journal=True, model_info=lambda: {"model_id": "m", "model_sha256": "f" * 64})
+        st = self.gw(layer)
+        self.chat(st, {"messages": [{"role": "user", "content": "Capital of Australia?"}], "max_tokens": 4})
+        self.chat(st, {"messages": [{"role": "user", "content": "Again, streamed"}], "max_tokens": 4, "stream": True})
+        recs = layer.records(None)
+        self.assertEqual([(r["role"], r["content"]) for r in recs],
+                         [("user", "Capital of Australia?"), ("assistant", "Canberra"),
+                          ("user", "Again, streamed"), ("assistant", "Canberra")])
+        self.assertTrue(layer.verify(None)["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,65 @@
+name: Aetherion Android release signing (disabled)
+
+# DISABLED BY DEFAULT. Runs only on manual dispatch AND only when the owner has separately approved
+# and set the repository variable AETHERION_ANDROID_SIGNING=enabled plus the signing secrets below.
+# This workflow creates no keys, changes no settings, publishes nothing and uploads the signed APK
+# only as a short-lived workflow artifact. See docs/aetherion-bootstrap/ANDROID-SIGNING.md.
+#
+# Secrets (owner-created; never printed):  AETHERION_ANDROID_KEYSTORE_B64, AETHERION_ANDROID_KEYSTORE_PASSWORD,
+#                                           AETHERION_ANDROID_KEY_ALIAS, AETHERION_ANDROID_KEY_PASSWORD
+# Variables (public):                       AETHERION_ANDROID_SIGNING=enabled, AETHERION_ANDROID_CERT_SHA256
+
+on:
+  workflow_dispatch:
+    inputs:
+      unsigned_apk_run_id:
+        description: "Run id whose artifact 'aetherion-android-unsigned-apk' holds the unsigned release APK"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    if: vars.AETHERION_ANDROID_SIGNING == 'enabled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download unsigned APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: aetherion-android-unsigned-apk
+          run-id: ${{ inputs.unsigned_apk_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/apk
+      - name: Sign and verify against the pinned certificate
+        env:
+          KEYSTORE_B64: ${{ secrets.AETHERION_ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.AETHERION_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.AETHERION_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.AETHERION_ANDROID_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ vars.AETHERION_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ks="$RUNNER_TEMP/release.jks"
+          trap 'shred -u "$ks" 2>/dev/null || rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
+          export KEYSTORE_FILE="$ks"
+          apk="$(find "$RUNNER_TEMP/apk" -name '*.apk' | head -1)"
+          runtime/android/signing/sign-apk.sh "$apk" "$RUNNER_TEMP/aetherion-release-signed.apk"
+      - name: Upload signed APK (workflow artifact, 7 days)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-android-signed-apk
+          path: ${{ runner.temp }}/aetherion-release-signed.apk
+          retention-days: 7
+          if-no-files-found: error

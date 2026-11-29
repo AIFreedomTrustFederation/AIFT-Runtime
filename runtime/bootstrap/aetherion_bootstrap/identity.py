@@ -1,0 +1,247 @@
+"""Model-agnostic Aetherion identity and persistent memory (first slice of aift.memory.fibonacci.v1).
+
+What this is aligned with (existing, not invented here):
+* AIFT-OS docs/platform/fibonacci-intelligence-memory-training.md, contract ``aift.memory.fibonacci.v1``
+  (proposed 2026-11-22): append-only "roots", scoped "trunk", rolling "branches" at Fibonacci
+  boundaries 1, 2, 3, 5, 8, 13, ..., heuristic budget weights 34:21:13:21:8, originals stay
+  authoritative and derived summaries/indexes are disposable and rebuildable.
+* AIFT-OS internal/uxi/engine.go systemPrompt() and AIFT-Runtime runtime/ai/chat.sh: the existing
+  "You are Aetherion ..." identity wording and its truthfulness rules.
+* mobox federation/ index (federation.manifest.json, knowledge-base/): Federation knowledge sources,
+  referenced by path, not copied.
+
+What is new here: one storage layout under ``$AETHERION_HOME`` that lives *outside* models/ and
+runtimes/, so installs, model switches and rollbacks never touch it, plus:
+
+* ``identity/identity.json`` (aift.aetherion.identity.v1): name, charter, knowledge source pointers.
+  It has no model fields, and the same identity is applied to whichever model is active.
+* ``memory/<scope>/roots.jsonl``: an append-only, SHA-256 hash-chained journal, one scope per
+  trust domain (browser origin or "local-owner"), so different origins are never conflated. Each
+  record carries the model id/digest that produced it as provenance only.
+* ``memory/<scope>/branches.json``: Fibonacci checkpoint boundaries over the journal. Summaries
+  are NOT generated in this slice (status "unsummarized"), so no model output is fabricated or presented as
+  memory.
+* ``budget()``: the 34:21:13:21:8 planner with system and output minimums enforced first.
+
+Journaling is OFF unless the owner enables it explicitly (consent). Identity injection only fills
+in a system message when a request has none. It never overrides one the caller sent.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+SCHEMA_IDENTITY = "aift.aetherion.identity.v1"
+SCHEMA_ROOT = "aift.memory.fibonacci.v1#root"
+GENESIS_HASH = "0" * 64
+BUDGET_WEIGHTS = {"recent": 34, "retrieved": 21, "summaries": 13, "output": 21, "system": 8}
+
+DEFAULT_CHARTER = (
+    "You are Aetherion, the local, sovereign assistant of the AI Freedom Trust Federation, running on "
+    "this person's own device. Be truthful, local-first, concise and evidence-aware. Do not claim that an "
+    "action ran unless an execution result proves it. Distinguish observed, inferred, planned and blocked "
+    "states. Recommend plans; humans consent and act."
+)
+DEFAULT_KNOWLEDGE = [
+    {"repo": "AIFreedomTrustFederation/mobox", "path": "federation/federation.manifest.json",
+     "role": "Federation repository/concept/agent index"},
+    {"repo": "AIFreedomTrustFederation/mobox", "path": "federation/knowledge-base/mysterion-seed.md",
+     "role": "Mysterion knowledge seed"},
+    {"repo": "AIFreedomTrustFederation/AIFT-OS", "path": "docs/platform/fibonacci-intelligence-memory-training.md",
+     "role": "aift.memory.fibonacci.v1 contract"},
+]
+_SCOPE_RE = re.compile(r"[^a-z0-9._-]+")
+
+
+def fibonacci_boundaries(limit: int) -> list[int]:
+    out, a, b = [], 1, 2
+    while a <= limit:
+        out.append(a)
+        a, b = b, a + b
+    return out
+
+
+def scope_for(origin: str | None) -> str:
+    """Trust-domain scope directory name: 'local-owner' for no Origin, else a sanitized origin."""
+    if not origin:
+        return "local-owner"
+    name = _SCOPE_RE.sub("_", origin.lower().replace("://", "__"))
+    return name[:120] + "-" + hashlib.sha256(origin.encode()).hexdigest()[:8]
+
+
+def budget(context_tokens: int, *, system_min: int = 64, output_min: int = 128) -> dict:
+    """Split one request's observed usable context with the contract's heuristic weights."""
+    if context_tokens < system_min + output_min + 1:
+        raise ValueError(f"context {context_tokens} cannot hold the system ({system_min}) and output ({output_min}) minimums")
+    total = sum(BUDGET_WEIGHTS.values())
+    raw = {k: context_tokens * w // total for k, w in BUDGET_WEIGHTS.items()}
+    raw["system"] = max(raw["system"], system_min)
+    raw["output"] = max(raw["output"], output_min)
+    over = sum(raw.values()) - context_tokens
+    for k in ("summaries", "retrieved", "recent"):  # take any excess from derived material first
+        if over <= 0:
+            break
+        cut = min(over, raw[k])
+        raw[k] -= cut
+        over -= cut
+    raw["context_tokens"] = context_tokens
+    return raw
+
+
+class IdentityLayer:
+    def __init__(self, home: Path, *, journal: bool = False, inject: bool = True, model_info=None):
+        self.home = Path(home)
+        self.identity_dir = self.home / "identity"
+        self.memory_dir = self.home / "memory"
+        self.journal_enabled = journal
+        self.inject = inject
+        self.model_info = model_info or (lambda: {})
+        self._lock = threading.RLock()  # re-entrant: append_turn holds it across both records
+        self.identity = self._load_or_create_identity()
+
+    # --- identity -------------------------------------------------------------------------------
+    def _load_or_create_identity(self) -> dict:
+        path = self.identity_dir / "identity.json"
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("schema") != SCHEMA_IDENTITY or not isinstance(data.get("charter"), str):
+                raise ValueError(f"{path}: not an {SCHEMA_IDENTITY} document")
+            return data
+        data = {"schema": SCHEMA_IDENTITY, "name": "Aetherion", "created_at": int(time.time()),
+                "charter": DEFAULT_CHARTER, "knowledge_sources": DEFAULT_KNOWLEDGE,
+                "memory_contract": "aift.memory.fibonacci.v1 (AIFT-OS, proposed)",
+                "note": "Model-agnostic: no model id or weights are part of the identity."}
+        self.identity_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return data
+
+    def prepare(self, body: dict) -> dict:
+        """Add the identity as the system message if (and only if) the caller sent none."""
+        msgs = body.get("messages")
+        if not self.inject or not isinstance(msgs, list):
+            return body
+        if any(isinstance(m, dict) and m.get("role") == "system" for m in msgs):
+            return body
+        return {**body, "messages": [{"role": "system", "content": self.identity["charter"]}] + msgs}
+
+    # --- memory ---------------------------------------------------------------------------------
+    def _scope_dir(self, origin: str | None) -> Path:
+        d = self.memory_dir / scope_for(origin)
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.memory_dir, 0o700)
+        except OSError:
+            pass
+        return d
+
+    @staticmethod
+    def _hash(record: dict) -> str:
+        body = {k: v for k, v in record.items() if k != "hash"}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def _tail(self, roots: Path) -> tuple[int, str]:
+        if not roots.exists():
+            return 0, GENESIS_HASH
+        last = None
+        with roots.open(encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    last = line
+        if not last:
+            return 0, GENESIS_HASH
+        rec = json.loads(last)
+        return rec["seq"], rec["hash"]
+
+    def append_turn(self, origin: str | None, user: str | None, reply: str | None) -> None:
+        """Append a user turn and its reply adjacently, even with concurrent requests."""
+        with self._lock:
+            if user:
+                self.append(origin, "user", user)
+            if reply:
+                self.append(origin, "assistant", reply)
+
+    def append(self, origin: str | None, role: str, content: str, session: str | None = None) -> dict | None:
+        if not self.journal_enabled:
+            return None
+        with self._lock:
+            d = self._scope_dir(origin)
+            roots = d / "roots.jsonl"
+            seq, prev = self._tail(roots)
+            info = self.model_info() or {}
+            rec = {"schema": SCHEMA_ROOT, "seq": seq + 1, "at": int(time.time()), "scope": scope_for(origin),
+                   "session": session, "role": role, "content": content,
+                   "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                   "model": {"id": info.get("model_id"), "sha256": info.get("model_sha256"),
+                             "edition": info.get("edition")},
+                   "prev": prev}
+            rec["hash"] = self._hash(rec)
+            with roots.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._update_branches(d, rec["seq"])
+            return rec
+
+    def _update_branches(self, d: Path, seq: int) -> None:
+        path = d / "branches.json"
+        data = json.loads(path.read_text()) if path.exists() else {"boundaries": []}
+        known = {b["turns"] for b in data["boundaries"]}
+        for f in fibonacci_boundaries(seq):
+            if f not in known:
+                data["boundaries"].append({"turns": f, "span": [1, f], "status": "unsummarized"})
+        data["boundaries"].sort(key=lambda b: b["turns"])
+        data["latest_seq"] = seq
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
+
+    def records(self, origin: str | None) -> list[dict]:
+        return self.scope_records(scope_for(origin))
+
+    def scope_records(self, scope: str) -> list[dict]:
+        roots = self.memory_dir / scope / "roots.jsonl"
+        if not roots.exists():
+            return []
+        return [json.loads(line) for line in roots.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def verify(self, origin: str | None) -> dict:
+        return self.verify_scope(scope_for(origin))
+
+    def verify_scope(self, scope: str) -> dict:
+        prev, n = GENESIS_HASH, 0
+        for rec in self.scope_records(scope):
+            n += 1
+            if rec.get("prev") != prev or rec.get("seq") != n or self._hash(rec) != rec.get("hash") \
+                    or hashlib.sha256(str(rec.get("content", "")).encode()).hexdigest() != rec.get("content_sha256"):
+                return {"ok": False, "records": n, "broken_at": n}
+            prev = rec["hash"]
+        return {"ok": True, "records": n, "head": prev}
+
+    def scopes(self) -> list[str]:
+        if not self.memory_dir.exists():
+            return []
+        return sorted(p.name for p in self.memory_dir.iterdir() if (p / "roots.jsonl").exists())
+
+
+def extract_reply(payload: bytes, stream: bool) -> str:
+    """Assistant text from an OpenAI-style response (JSON) or SSE stream, best effort."""
+    try:
+        if not stream:
+            data = json.loads(payload)
+            return data["choices"][0]["message"].get("content") or ""
+        parts = []
+        for line in payload.decode("utf-8", "replace").splitlines():
+            if line.startswith("data: ") and line[6:].strip() != "[DONE]":
+                delta = json.loads(line[6:])["choices"][0].get("delta") or {}
+                parts.append(delta.get("content") or "")
+        return "".join(parts)
+    except (ValueError, KeyError, IndexError, TypeError):
+        return ""

@@ -1,0 +1,294 @@
+name: Aetherion runtime build
+
+# Builds a CPU-only, loopback-only llama-server for each Aetherion runtime target,
+# runs the bootstrap engine end to end on linux-x64 with a tiny Apache-2.0 model,
+# and records GitHub artifact attestations (SLSA build provenance).
+# Publishing is manual (workflow_dispatch from main only) and DRAFT-ONLY. No model weights are
+# ever uploaded by this workflow.
+
+on:
+  pull_request:
+    paths:
+      - "runtime/bootstrap/**"
+      - "tests/test_aetherion_bootstrap.py"
+      - "tests/test_aetherion_editions.py"
+      - "tests/test_aetherion_resources.py"
+      - "tests/test_aetherion_identity.py"
+      - "tests/test_aetherion_release_bundle.py"
+      - "tests/test_aetherion_release_workflow.py"
+      - "tests/test_aetherion_acceptance.py"
+      - "tests/fixtures/**"
+      - "runtime/android/**"
+      - ".github/workflows/aetherion-runtime-build.yml"
+  push:
+    branches: [main]
+    paths:
+      - "runtime/bootstrap/**"
+      - "runtime/android/**"
+      - ".github/workflows/aetherion-runtime-build.yml"
+  workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Create a DRAFT pre-release with the runtime archives and manifest (never public until a human publishes it)"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Draft release tag, e.g. aetherion-runtime-v0.1.0"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aetherion-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: android-arm64
+            runner: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build cmake
+
+      - name: Fetch pinned llama.cpp source
+        run: |
+          tag=$(python3 -c 'import json;print(json.load(open("runtime/bootstrap/llama-cpp.lock.json"))["tag"])')
+          want=$(python3 -c 'import json;print(json.load(open("runtime/bootstrap/llama-cpp.lock.json"))["commit"])')
+          git clone --quiet --depth 1 --branch "$tag" https://github.com/ggml-org/llama.cpp "$RUNNER_TEMP/llama.cpp"
+          got=$(git -C "$RUNNER_TEMP/llama.cpp" rev-parse HEAD)
+          test "$got" = "$want" || { echo "llama.cpp $tag resolved to $got, expected $want" >&2; exit 1; }
+
+      - name: Build llama-server
+        # android-arm64 uses the runner's preinstalled NDK via ANDROID_NDK_LATEST_HOME.
+        run: bash runtime/bootstrap/build-llama-cpp.sh "${{ matrix.target }}" "$RUNNER_TEMP/llama.cpp" "$RUNNER_TEMP/out"
+
+      - name: Smoke-test binary (native targets)
+        if: matrix.target != 'android-arm64'
+        run: |
+          "$RUNNER_TEMP/out/aetherion-runtime-${{ matrix.target }}/bin/llama-server" --version
+          file "$RUNNER_TEMP/out/aetherion-runtime-${{ matrix.target }}/bin/llama-server"
+
+      - name: Inspect cross-compiled binary (android-arm64, not executed)
+        if: matrix.target == 'android-arm64'
+        run: file "$RUNNER_TEMP/out/aetherion-runtime-android-arm64/bin/llama-server" | tee /dev/stderr | grep -q "ARM aarch64"
+
+      - name: Bootstrap end to end with the Community Edition catalog (linux-x64)
+        if: matrix.target == 'linux-x64'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"; e2e="$RUNNER_TEMP/e2e"; mkdir -p "$e2e"
+          python3 - "$out" "$e2e/runtime.json" <<'PY'
+          import json, os, sys
+          out, dest = sys.argv[1], sys.argv[2]
+          rt = os.path.join(out, "aetherion-runtime-linux-x64.tar.gz")
+          sha = open(rt + ".sha256").read().split()[0]
+          json.dump({"schema": "aift.aetherion.release-manifest.v1", "version": "ci", "channel": "test",
+            "runtimes": [{"target": "linux-x64", "format": "tar.gz",
+              "entrypoint": "aetherion-runtime-linux-x64/bin/llama-server", "urls": ["file://" + rt],
+              "sha256": sha, "size": os.path.getsize(rt), "license": {"id": "MIT", "redistribution": "allowed"}}],
+            "models": []}, open(dest, "w"))
+          PY
+          export AETHERION_HOME="$e2e/home"
+          B=runtime/bootstrap/aetherion-bootstrap
+          C=runtime/bootstrap/manifests/aetherion-models.v1.json
+          $B detect
+          # Policy: the research model must be refused without the explicit opt-in + acknowledgement.
+          rc=0; $B install --manifest "$e2e/runtime.json" --manifest "$C" --allow-file-urls \
+            --edition research --model qwen2.5-3b-instruct-q4km-research >/dev/null 2>&1 || rc=$?
+          test "$rc" = 4
+          # Community install of the smallest catalog model (pinned upstream URL + SHA-256), real inference.
+          $B install --manifest "$e2e/runtime.json" --manifest "$C" --allow-file-urls \
+            --model qwen2.5-0.5b-instruct-q4km --verify | tee "$e2e/install.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d["verify"]["self_test"]; c=d["installed"]; assert d["verify"]["ready"] and t["passed"], d; assert c["edition"]=="community" and c["license_id"]=="Apache-2.0", c; open(c["license_file"]).read(); open(c["notice_file"]).read(); print("real inference:", t)' "$e2e/install.json"
+          if ss -ltn | grep -qE ':18080\b'; then echo "llama-server still listening after verify" >&2; exit 1; fi
+
+      - name: Device acceptance harness on the real install (linux-x64, NON-PHYSICAL)
+        # Same command an operator runs on a phone. On a hosted runner it must report
+        # PASS-NON-PHYSICAL (exit 10): real inference, never physical acceptance.
+        if: matrix.target == 'linux-x64'
+        run: |
+          set -euo pipefail
+          export AETHERION_HOME="$RUNNER_TEMP/e2e/home"
+          rc=0
+          bash runtime/android/acceptance/aetherion-android-acceptance.sh \
+            --archive "$RUNNER_TEMP/out/aetherion-runtime-linux-x64.tar.gz" --idle-seconds 15 \
+            --memory-write-test --out "$RUNNER_TEMP/acceptance" || rc=$?
+          cat "$RUNNER_TEMP/acceptance/record.md" >> "$GITHUB_STEP_SUMMARY"
+          test "$rc" = 10 || { echo "harness exit $rc (expected 10 = PASS-NON-PHYSICAL)" >&2; exit 1; }
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["verdict"]=="PASS-NON-PHYSICAL" and r["physical"] is False, r["verdict"]; c={x["id"]:x["status"] for x in r["checks"]}; assert c["inference"]=="pass" and c["crash_recovery"]=="pass" and c["idle_reload"]=="pass", c; print(json.dumps(c))' "$RUNNER_TEMP/acceptance/record.json"
+          if ss -ltn | grep -qE ':(8796|18080)\b'; then echo "harness left a listener behind" >&2; exit 1; fi
+
+      - name: Upload acceptance record (linux-x64, non-physical)
+        if: always() && matrix.target == 'linux-x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-acceptance-linux-x64-nonphysical
+          path: ${{ runner.temp }}/acceptance/
+          if-no-files-found: warn
+
+      - name: Upload runtime archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-runtime-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/out/aetherion-runtime-${{ matrix.target }}.tar.gz
+            ${{ runner.temp }}/out/aetherion-runtime-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: ${{ runner.temp }}/out/aetherion-runtime-${{ matrix.target }}.tar.gz
+
+  release-bundle:
+    # Dry run on every build: assemble exactly what a draft release would contain (attested archives,
+    # manifest, checksums, LICENSE, NOTICE, third-party notices; never weights), attest the manifest
+    # and SHA256SUMS, and upload the bundle as a workflow artifact. Nothing is released here.
+    name: release bundle (dry run, no release)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download runtime archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: aetherion-runtime-*
+          path: ${{ runner.temp }}/artifacts
+          merge-multiple: true
+      - name: Assemble bundle
+        run: |
+          python3 runtime/bootstrap/assemble-release-bundle.py --version "dry-run-${GITHUB_SHA::12}" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/DRY-RUN-NOT-RELEASED" \
+            --artifacts "$RUNNER_TEMP/artifacts" --out "$RUNNER_TEMP/bundle"
+          (cd "$RUNNER_TEMP/bundle" && sha256sum -c SHA256SUMS)
+          if find "$RUNNER_TEMP/bundle" -name '*.gguf' | grep -q .; then echo "weights in bundle" >&2; exit 1; fi
+      - name: Attest manifest and checksums
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            ${{ runner.temp }}/bundle/aetherion-release-manifest.json
+            ${{ runner.temp }}/bundle/SHA256SUMS
+      - name: Upload bundle (workflow artifact only)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-release-bundle-dry-run
+          path: ${{ runner.temp }}/bundle
+          if-no-files-found: error
+
+  draft-release:
+    # Manual, DRAFT-ONLY, main-only. Every guard fails closed: a dispatch from any ref other than
+    # refs/heads/main, a malformed tag, an existing release, an unattested runtime archive, or a
+    # release that does not come back as a draft fails the job. The exact manifest and SHA256SUMS
+    # uploaded to the draft are attested before the draft is created. Publishing is a human action.
+    name: draft release (manual, main only)
+    needs: [build, release-bundle]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Refuse anything but a manual dispatch from main (fail closed)
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test "$EVENT" = "workflow_dispatch" || { echo "draft release: event $EVENT refused" >&2; exit 1; }
+          if [ "$REF_TYPE" != "branch" ] || [ "$REF" != "refs/heads/main" ]; then
+            echo "draft release: only refs/heads/main may create a draft (got $REF)" >&2; exit 1
+          fi
+          printf '%s' "$TAG" | grep -Eq '^aetherion-runtime-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+            || { echo "draft release: tag must look like aetherion-runtime-v0.1.0" >&2; exit 1; }
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download runtime archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: aetherion-runtime-*
+          path: dist
+          merge-multiple: true
+      - name: Verify runtime archive attestations from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for f in dist/aetherion-runtime-*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+              --source-ref refs/heads/main --deny-self-hosted-runners \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/aetherion-runtime-build.yml"
+          done
+      - name: Assemble release bundle
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 runtime/bootstrap/assemble-release-bundle.py --version "$TAG" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG" \
+            --artifacts dist --out bundle
+          (cd bundle && sha256sum -c SHA256SUMS)
+          if find bundle -name '*.gguf' | grep -q .; then echo "weights in bundle" >&2; exit 1; fi
+      - name: Attest the draft-release manifest and checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            bundle/aetherion-release-manifest.json
+            bundle/SHA256SUMS
+      - name: Refuse to touch an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "draft release: $TAG already exists; refusing to modify it" >&2; exit 1
+          fi
+      - name: Create DRAFT pre-release (never published automatically)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --target "$GITHUB_SHA" \
+            --title "Aetherion runtime $TAG (draft)" \
+            --notes-file bundle/NOTICE.md \
+            bundle/*
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" \
+            || { echo "draft release: $TAG is not a draft" >&2; exit 1; }
