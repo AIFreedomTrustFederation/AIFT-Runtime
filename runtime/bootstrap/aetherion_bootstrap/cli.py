@@ -425,6 +425,12 @@ def cmd_memory(args) -> int:
     if args.action == "identity":
         _print(layer.identity)
         return 0
+    if args.action == "recall":
+        if not args.query:
+            raise ValueError("memory recall requires a query")
+        result = layer.recall(None, args.query)
+        _print(result)
+        return 0 if result["status"] in ("verified", "empty") else 8
     scopes = layer.scopes()
     if args.action == "stats":
         _print({"identity": layer.identity["name"], "journal_scopes": {sc: len(layer.scope_records(sc)) for sc in scopes}})
@@ -507,7 +513,8 @@ def build_parser() -> argparse.ArgumentParser:
     ac.add_argument("--out", help="record directory (default: <home>/acceptance/<UTC timestamp>)")
     ac.set_defaults(func=lambda a: __import__("aetherion_bootstrap.acceptance", fromlist=["x"]).cmd_acceptance(a))
     mm = sub.add_parser("memory", help="model-agnostic identity and memory journal")
-    mm.add_argument("action", choices=["identity", "stats", "verify"])
+    mm.add_argument("action", choices=["identity", "stats", "verify", "recall"])
+    mm.add_argument("query", nargs="?", help="explicit recall from local-owner journal only")
     mm.set_defaults(func=cmd_memory)
     u = sub.add_parser("unit")
     u.add_argument("kind", choices=["systemd", "launchd", "windows"])
