@@ -50,6 +50,15 @@ files are kept for inspection. `rollback` remains the manual one-step switch.
 
 Device acceptance: see `runtime/android/acceptance/README.md`.
 
+**Experimental calibration (shadow mode).** Every successful load records the llama-server's peak
+resident memory (VmHWM), context and the memory available before it started, per model digest
+(newest 21 kept). `$B calibration` reports what a calibrated requirement (largest observed peak ×
+1.25 + the OS/service reserve) *would* decide next to what production admission *did* decide.
+Evidence counts as sufficient only with ≥ 5 samples on ≥ 2 days whose peaks agree within 20 %.
+The report is advisory: no start, serve, install or gateway path reads it, and the 2048 MiB
+Android floor stays authoritative until an approved, reviewed change backed by physical
+acceptance records replaces it.
+
 Ports: llama-server `127.0.0.1:18080` (API key required, browser CORS disabled); gateway
 `127.0.0.1:8796` (the only browser-facing endpoint). The legacy `127.0.0.1:8080` server
 started by `runtime/ai/start.sh` is detected, not touched.
