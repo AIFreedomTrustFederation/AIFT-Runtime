@@ -538,7 +538,7 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
                 "pass" if inner and inner == installed else "fail",
                 f"archive {str(inner)[:16]}, installed {str(installed)[:16]}")
         if args.attest:
-            gh = shutil.which("gh")
+            gh = os.environ.get("AETHERION_GH") or shutil.which("gh")
             if not gh:
                 run.add("attestation", "Build provenance attestation (gh attestation verify)", "fail", "gh not installed")
             else:
