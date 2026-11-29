@@ -11,6 +11,8 @@
 # android-arm64 requires ANDROID_NDK (or ANDROID_NDK_HOME / ANDROID_NDK_LATEST_HOME).
 set -Eeuo pipefail
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 target="${1:?target required: linux-x64 | linux-arm64 | android-arm64}"
 src="$(cd "${2:?llama.cpp source dir required}" && pwd)"
 out="$(mkdir -p "${3:?output dir required}" && cd "$3" && pwd)"
@@ -70,6 +72,7 @@ rm -rf "$stage"
 mkdir -p "$stage/bin"
 cp "$build/bin/llama-server" "$stage/bin/llama-server"
 cp "$src/LICENSE" "$stage/LICENSE.llama.cpp"
+python3 "$here/third-party-notices.py" "$src" "$stage/THIRD-PARTY-NOTICES.txt"
 
 src_commit="$(git -C "$src" rev-parse HEAD 2>/dev/null || echo unknown)"
 src_tag="$(git -C "$src" describe --tags --exact-match 2>/dev/null || echo "")"
