@@ -162,8 +162,10 @@ jobs:
           certs="$("$bt/apksigner" verify --print-certs "$dbg")"
           # Public metadata of the runner's throwaway debug certificate (no key material).
           sed 's/^/apksigner: /' <<<"$certs" >&2
-          grep -Eq "^Signer #1 certificate DN: .*CN=Android Debug" <<<"$certs"
-          fp="$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          # Old ("Signer #1 certificate …") and scheme-prefixed ("V2 Signer: certificate …") formats.
+          signer='^(Signer #1|V[0-9]+(\.[0-9]+)? Signer):? certificate'
+          grep -Eq "$signer DN: .*CN=Android Debug" <<<"$certs"
+          fp="$(sed -nE "s/$signer SHA-256 digest: ([0-9a-f]{64})\$/\\3/p" <<<"$certs" | head -1)"
           ANDROID_HOME="$ANDROID_HOME" runtime/android/signing/verify-apk.sh "$dbg" "$fp"
           mkdir -p "$RUNNER_TEMP/apk"
           cp "$rel" "$RUNNER_TEMP/apk/aetherion-android-release-unsigned.apk"
