@@ -4,7 +4,22 @@ One command checks the **installed** Aetherion slot on this device through its w
 and writes a hash-stamped evidence record. It is the reusable procedure for physical Android
 acceptance; the same command runs on Linux hosts, where it is always reported as non-physical.
 
-## Run it (Termux on the device)
+## One command: install, accept, collect evidence
+
+```sh
+# the android-arm64 runtime archive of the exact commit under test (a CI artifact)
+gh run download <run-id> -R AIFreedomTrustFederation/AIFT-Runtime -n aetherion-runtime-android-arm64
+bash runtime/android/acceptance/install-and-accept.sh aetherion-runtime-android-arm64.tar.gz
+```
+
+It pins the archive's SHA-256 in a local runtime manifest, installs the Community model chosen
+for this device (downloaded and verified, **not started**), runs the acceptance harness with
+`--archive` (and `--attest` when `gh` is installed), and writes `SHA256SUMS` plus
+`<run>.evidence.tar.gz`. Model licences that require acceptance are never accepted for you: pass
+`--accept-license <id>` after reading the licence. Extra options go to the harness. Exit code is
+the harness verdict; `5` means the install was refused and nothing was started.
+
+## Run it (Termux on the device, already installed)
 
 ```sh
 # once: install the Community model with the bootstrap (see runtime/bootstrap/README.md)

@@ -306,6 +306,77 @@ class OwnershipHelperTests(unittest.TestCase):
             self.assertIsNone(acceptance.archive_binary_sha256(Path(d) / "missing.tar.gz"))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc for process ownership")
+class InstallAndAcceptScriptTests(unittest.TestCase):
+    """runtime/android/acceptance/install-and-accept.sh end to end against a fake runtime archive."""
+
+    def setUp(self):
+        import tarfile
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        binary = build_fake_server(self.tmp)
+        if binary is None:
+            self.skipTest("no C compiler / Python headers to build the fake llama-server fixture")
+        self.archive = self.tmp / "aetherion-runtime-linux-x64.tar.gz"
+        with tarfile.open(self.archive, "w:gz") as tar:
+            tar.add(binary, arcname="aetherion-runtime-linux-x64/bin/llama-server")
+        model = self.tmp / "fixture.gguf"
+        model.write_bytes(os.urandom(1024 * 1024))
+        digest = service_sha(model)
+        cat = json.loads((ROOT / "runtime" / "bootstrap" / "manifests" / "aetherion-models.v1.json").read_text())
+        m = next(x for x in cat["models"] if x["id"] == "qwen2.5-0.5b-instruct-q4km")
+        m.update(sha256=digest, size=model.stat().st_size, urls=["file://" + str(model)])
+        m["record"].update(sha256=digest, size=model.stat().st_size)
+        lic = self.tmp / "LICENSE.txt"
+        lic.write_text("Apache License 2.0 (test fixture copy)\n")
+        m["record"]["license"].update(text_url="file://" + str(lic), text_sha256=service_sha(lic),
+                                      text_size=lic.stat().st_size)
+        cat["defaults"]["community"] = {p: m["id"] for p in cat["defaults"]["community"]}
+        self.catalog = self.tmp / "catalog.json"
+        self.write_catalog(cat)
+        self.cat = cat
+        self.home = self.tmp / "home"
+
+    def write_catalog(self, cat):
+        self.catalog.write_text(json.dumps(cat))
+
+    def run_script(self, *extra):
+        env = dict(os.environ, AETHERION_HOME=str(self.home), AETHERION_CATALOG=str(self.catalog))
+        env.pop("GH_TOKEN", None)
+        env["PATH"] = ":".join(p for p in env["PATH"].split(":") if not (Path(p) / "gh").exists())
+        return subprocess.run(["bash", str(ROOT / "runtime/android/acceptance/install-and-accept.sh"), str(self.archive),
+                               "--gateway-port", str(free_port()), "--upstream-port", str(free_port()),
+                               "--idle-seconds", "4", *extra],
+                              env=env, capture_output=True, text=True, timeout=600)
+
+    def test_one_command_install_acceptance_and_evidence(self):
+        res = self.run_script()
+        self.assertEqual(res.returncode, 10, res.stderr[-3000:])
+        runs = sorted((self.home / "acceptance").iterdir())
+        out = next(p for p in runs if p.is_dir())
+        record = json.loads((out / "record.json").read_text())
+        self.assertEqual(record["verdict"], "PASS-NON-PHYSICAL")
+        by_id = {c["id"]: c["status"] for c in record["checks"]}
+        self.assertEqual((by_id["archive_sha256"], by_id["runtime_binary"]), ("pass", "pass"))
+        self.assertEqual(by_id["attestation"], "skipped", "no gh: never claimed")
+        self.assertTrue(json.loads((out / "install.json").read_text())["activated"])
+        sums = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=out, capture_output=True, text=True)
+        self.assertEqual(sums.returncode, 0, sums.stdout + sums.stderr)
+        self.assertTrue(Path(str(out) + ".evidence.tar.gz").is_file())
+
+    def test_licence_is_never_accepted_for_the_operator(self):
+        m = next(x for x in self.cat["models"] if x["id"] == "qwen2.5-0.5b-instruct-q4km")
+        m["license"]["requires_acceptance"] = True
+        self.write_catalog(self.cat)
+        res = self.run_script()
+        self.assertEqual(res.returncode, 5, res.stderr[-2000:])
+        self.assertIn("--accept-license", res.stderr)
+        self.assertFalse((self.home / "state.json").exists() and
+                         json.loads((self.home / "state.json").read_text()).get("current"))
+        res = self.run_script("--accept-license", "Apache-2.0")
+        self.assertEqual(res.returncode, 10, res.stderr[-3000:])
+
+
 def service_sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
