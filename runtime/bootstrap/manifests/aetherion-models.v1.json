@@ -1,0 +1,395 @@
+{
+  "schema": "aift.aetherion.release-manifest.v1",
+  "version": "aetherion-models-2026.11.29",
+  "channel": "preview",
+  "runtimes": [],
+  "models": [
+    {
+      "id": "qwen2.5-0.5b-instruct-q4km",
+      "name": "Qwen2.5 0.5B Instruct",
+      "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "profile": "lightweight",
+      "context_default": 4096,
+      "min_hardware": {
+        "ram_mib": 1024,
+        "disk_mib": 600,
+        "arch": [
+          "x64",
+          "arm64"
+        ]
+      },
+      "urls": [
+        "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+      ],
+      "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "size": 491400032,
+      "license": {
+        "id": "Apache-2.0",
+        "redistribution": "allowed",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/LICENSE",
+        "requires_acceptance": false,
+        "commercial_use": true
+      },
+      "provenance": {
+        "type": "none"
+      },
+      "record": {
+        "schema": "aift.aetherion.model-record.v1",
+        "edition": "community",
+        "origin": {
+          "host": "huggingface",
+          "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+          "revision": "9217f5db79a29953eb74d5343926648285ec7e67",
+          "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        },
+        "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "size": 491400032,
+        "license": {
+          "id": "Apache-2.0",
+          "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/LICENSE",
+          "text_url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/LICENSE",
+          "text_sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+          "text_size": 11343
+        },
+        "permitted_purposes": [
+          "commercial",
+          "research",
+          "evaluation",
+          "education",
+          "personal"
+        ],
+        "redistribution_allowed": true,
+        "attribution": {
+          "notice_required": false,
+          "notice_text": null,
+          "display": null,
+          "license_copy_required": true
+        },
+        "training_provenance": {
+          "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+          "developer": "Alibaba Cloud (Qwen team)",
+          "data_summary": "Not publicly released; see Qwen2.5 technical report"
+        },
+        "modifications": [
+          {
+            "by": "Qwen team",
+            "change": "GGUF Q4_K_M quantization of the upstream release (file unmodified since)"
+          }
+        ],
+        "release_eligible": true,
+        "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
+      }
+    },
+    {
+      "id": "olmo-2-0425-1b-instruct-q4km",
+      "name": "OLMo 2 1B Instruct (0425)",
+      "base_model": "allenai/OLMo-2-0425-1B-Instruct",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "profile": "mobile",
+      "context_default": 4096,
+      "min_hardware": {
+        "ram_mib": 3072,
+        "disk_mib": 1200,
+        "arch": [
+          "x64",
+          "arm64"
+        ]
+      },
+      "urls": [
+        "https://huggingface.co/allenai/OLMo-2-0425-1B-Instruct-GGUF/resolve/62f8c199538474c3e33ed5d7e0580abd66686a27/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf"
+      ],
+      "sha256": "abd8187934a438fbf7cfff0a1de5b9d2793ce913f158794df1951dcba6c93cc6",
+      "size": 935515296,
+      "license": {
+        "id": "Apache-2.0",
+        "redistribution": "allowed",
+        "url": "https://huggingface.co/allenai/OLMo-2-0425-1B-Instruct/blob/48d788eca847d4d7548f375ad03d3c9312f6139e/README.md#license-and-use",
+        "requires_acceptance": false,
+        "commercial_use": true
+      },
+      "provenance": {
+        "type": "none"
+      },
+      "record": {
+        "schema": "aift.aetherion.model-record.v1",
+        "edition": "community",
+        "origin": {
+          "host": "huggingface",
+          "repo": "allenai/OLMo-2-0425-1B-Instruct-GGUF",
+          "revision": "62f8c199538474c3e33ed5d7e0580abd66686a27",
+          "file": "OLMo-2-0425-1B-Instruct-Q4_K_M.gguf"
+        },
+        "sha256": "abd8187934a438fbf7cfff0a1de5b9d2793ce913f158794df1951dcba6c93cc6",
+        "size": 935515296,
+        "license": {
+          "id": "Apache-2.0",
+          "url": "https://huggingface.co/allenai/OLMo-2-0425-1B-Instruct/blob/48d788eca847d4d7548f375ad03d3c9312f6139e/README.md#license-and-use",
+          "text_url": "https://raw.githubusercontent.com/allenai/OLMo/090253dac6688f2532509daa7aa2eb5fae50e956/LICENSE",
+          "text_sha256": "62fb8a3a9621dc2388174caaabe9c2317b694bb9a1d46c98bcf5655b68f51be3",
+          "text_size": 11359
+        },
+        "permitted_purposes": [
+          "commercial",
+          "research",
+          "evaluation",
+          "education",
+          "personal"
+        ],
+        "redistribution_allowed": true,
+        "attribution": {
+          "notice_required": false,
+          "notice_text": null,
+          "display": null,
+          "license_copy_required": true
+        },
+        "training_provenance": {
+          "base_model": "allenai/OLMo-2-0425-1B-Instruct",
+          "developer": "Allen Institute for AI (Ai2)",
+          "data_summary": "Fully open: OLMo-mix/Dolmino pretraining, Tulu 3 post-training, RLVR; data, code and checkpoints published. Ai2 states it is intended for research and educational use (Responsible Use Guidelines; not a license restriction)."
+        },
+        "modifications": [
+          {
+            "by": "Ai2",
+            "change": "GGUF Q4_K_M quantization of the upstream release (file unmodified since)"
+          }
+        ],
+        "release_eligible": true,
+        "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
+      }
+    },
+    {
+      "id": "qwen2.5-1.5b-instruct-q4km",
+      "name": "Qwen2.5 1.5B Instruct",
+      "base_model": "Qwen/Qwen2.5-1.5B-Instruct",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "profile": "standard",
+      "context_default": 8192,
+      "min_hardware": {
+        "ram_mib": 3072,
+        "disk_mib": 1400,
+        "arch": [
+          "x64",
+          "arm64"
+        ]
+      },
+      "urls": [
+        "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+      ],
+      "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+      "size": 1117320736,
+      "license": {
+        "id": "Apache-2.0",
+        "redistribution": "allowed",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/LICENSE",
+        "requires_acceptance": false,
+        "commercial_use": true
+      },
+      "provenance": {
+        "type": "none"
+      },
+      "record": {
+        "schema": "aift.aetherion.model-record.v1",
+        "edition": "community",
+        "origin": {
+          "host": "huggingface",
+          "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+          "revision": "91cad51170dc346986eccefdc2dd33a9da36ead9",
+          "file": "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        },
+        "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+        "size": 1117320736,
+        "license": {
+          "id": "Apache-2.0",
+          "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/LICENSE",
+          "text_url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/LICENSE",
+          "text_sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+          "text_size": 11343
+        },
+        "permitted_purposes": [
+          "commercial",
+          "research",
+          "evaluation",
+          "education",
+          "personal"
+        ],
+        "redistribution_allowed": true,
+        "attribution": {
+          "notice_required": false,
+          "notice_text": null,
+          "display": null,
+          "license_copy_required": true
+        },
+        "training_provenance": {
+          "base_model": "Qwen/Qwen2.5-1.5B-Instruct",
+          "developer": "Alibaba Cloud (Qwen team)",
+          "data_summary": "Not publicly released; see Qwen2.5 technical report"
+        },
+        "modifications": [
+          {
+            "by": "Qwen team",
+            "change": "GGUF Q4_K_M quantization of the upstream release (file unmodified since)"
+          }
+        ],
+        "release_eligible": true,
+        "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
+      }
+    },
+    {
+      "id": "olmo-3-7b-instruct-q4km",
+      "name": "Olmo 3 7B Instruct",
+      "base_model": "allenai/Olmo-3-7B-Instruct",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "profile": "advanced",
+      "context_default": 4096,
+      "min_hardware": {
+        "ram_mib": 12288,
+        "disk_mib": 5000,
+        "arch": [
+          "x64",
+          "arm64"
+        ]
+      },
+      "urls": [
+        "https://huggingface.co/lmstudio-community/Olmo-3-7B-Instruct-GGUF/resolve/893e8b40befaf8a27cadd1349c0a9cbbe529cffd/Olmo-3-7B-Instruct-Q4_K_M.gguf"
+      ],
+      "sha256": "a87e10578f328b087f888ac7bd1018555e26028a1130980f20312b4de3a10d70",
+      "size": 4471601152,
+      "license": {
+        "id": "Apache-2.0",
+        "redistribution": "allowed",
+        "url": "https://huggingface.co/allenai/Olmo-3-7B-Instruct/blob/6e5971d9eba42665f5bd5a0fcf047f299ce1dccc/README.md#license",
+        "requires_acceptance": false,
+        "commercial_use": true
+      },
+      "provenance": {
+        "type": "none"
+      },
+      "record": {
+        "schema": "aift.aetherion.model-record.v1",
+        "edition": "community",
+        "origin": {
+          "host": "huggingface",
+          "repo": "lmstudio-community/Olmo-3-7B-Instruct-GGUF",
+          "revision": "893e8b40befaf8a27cadd1349c0a9cbbe529cffd",
+          "file": "Olmo-3-7B-Instruct-Q4_K_M.gguf"
+        },
+        "sha256": "a87e10578f328b087f888ac7bd1018555e26028a1130980f20312b4de3a10d70",
+        "size": 4471601152,
+        "license": {
+          "id": "Apache-2.0",
+          "url": "https://huggingface.co/allenai/Olmo-3-7B-Instruct/blob/6e5971d9eba42665f5bd5a0fcf047f299ce1dccc/README.md#license",
+          "text_url": "https://raw.githubusercontent.com/allenai/OLMo/090253dac6688f2532509daa7aa2eb5fae50e956/LICENSE",
+          "text_sha256": "62fb8a3a9621dc2388174caaabe9c2317b694bb9a1d46c98bcf5655b68f51be3",
+          "text_size": 11359
+        },
+        "permitted_purposes": [
+          "commercial",
+          "research",
+          "evaluation",
+          "education",
+          "personal"
+        ],
+        "redistribution_allowed": true,
+        "attribution": {
+          "notice_required": false,
+          "notice_text": null,
+          "display": null,
+          "license_copy_required": true
+        },
+        "training_provenance": {
+          "base_model": "allenai/Olmo-3-7B-Instruct",
+          "developer": "Allen Institute for AI (Ai2)",
+          "data_summary": "Fully open Olmo 3 data/code/checkpoints (Dolma 3, Dolci post-training). Ai2 states it is intended for research and educational use (Responsible Use Guidelines)."
+        },
+        "modifications": [
+          {
+            "by": "lmstudio-community (third party, not Ai2)",
+            "change": "GGUF Q4_K_M conversion with llama.cpp b7112; embedded chat template fails on llama.cpp b12843, so chatml is forced"
+          }
+        ],
+        "release_eligible": false,
+        "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
+      },
+      "chat_template": "chatml"
+    },
+    {
+      "id": "qwen2.5-3b-instruct-q4km-research",
+      "name": "Aetherion Research Edition (Qwen2.5 3B Instruct)",
+      "base_model": "Qwen/Qwen2.5-3B-Instruct",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "profile": "mobile",
+      "context_default": 2048,
+      "min_hardware": {
+        "ram_mib": 4096,
+        "disk_mib": 2400,
+        "arch": [
+          "x64",
+          "arm64"
+        ]
+      },
+      "urls": [
+        "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/7dabda4d13d513e3e842b20f0d435c732f172cbe/qwen2.5-3b-instruct-q4_k_m.gguf"
+      ],
+      "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+      "size": 2104932768,
+      "license": {
+        "id": "qwen-research",
+        "redistribution": "conditional",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/blob/7dabda4d13d513e3e842b20f0d435c732f172cbe/LICENSE",
+        "requires_acceptance": true,
+        "commercial_use": false
+      },
+      "provenance": {
+        "type": "none"
+      },
+      "record": {
+        "schema": "aift.aetherion.model-record.v1",
+        "edition": "research",
+        "origin": {
+          "host": "huggingface",
+          "repo": "Qwen/Qwen2.5-3B-Instruct-GGUF",
+          "revision": "7dabda4d13d513e3e842b20f0d435c732f172cbe",
+          "file": "qwen2.5-3b-instruct-q4_k_m.gguf"
+        },
+        "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+        "size": 2104932768,
+        "license": {
+          "id": "qwen-research",
+          "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/blob/7dabda4d13d513e3e842b20f0d435c732f172cbe/LICENSE",
+          "text_url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/7dabda4d13d513e3e842b20f0d435c732f172cbe/LICENSE",
+          "text_sha256": "ef52482bb785733093dc9a2e8edd8e764c77d12d8e9d8f10a80c9b547d32d0f9",
+          "text_size": 7388
+        },
+        "permitted_purposes": [
+          "research",
+          "evaluation"
+        ],
+        "redistribution_allowed": true,
+        "attribution": {
+          "notice_required": true,
+          "notice_text": "Qwen is licensed under the Qwen RESEARCH LICENSE AGREEMENT, Copyright (c) Alibaba Cloud. All Rights Reserved.",
+          "display": "Built with Qwen (required if outputs are used to train or improve a distributed model)",
+          "license_copy_required": true
+        },
+        "training_provenance": {
+          "base_model": "Qwen/Qwen2.5-3B-Instruct",
+          "developer": "Alibaba Cloud (Qwen team)",
+          "data_summary": "Not publicly released; see Qwen2.5 technical report"
+        },
+        "modifications": [
+          {
+            "by": "Qwen team",
+            "change": "GGUF Q4_K_M quantization of the upstream release (file unmodified since)"
+          }
+        ],
+        "release_eligible": true
+      }
+    }
+  ]
+}

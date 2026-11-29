@@ -101,9 +101,27 @@ def validate(doc: dict, allow_file_urls: bool = False) -> dict:
         hw = model.get("min_hardware")
         if not isinstance(hw, dict) or not isinstance(hw.get("ram_mib"), int) or not isinstance(hw.get("disk_mib"), int):
             raise ManifestError(f"{where}.min_hardware: ram_mib and disk_mib integers required")
+        ct = model.get("chat_template")
+        if ct is not None and (not isinstance(ct, str) or not re.match(r"^[a-z0-9][a-z0-9_.-]{0,31}$", ct)):
+            raise ManifestError(f"{where}.chat_template: name of a llama.cpp built-in template, e.g. chatml")
         if not isinstance(model.get("base_model"), str) or not model["base_model"]:
             raise ManifestError(f"{where}.base_model: upstream model identity required")
     return doc
+
+
+def merge(docs: list[dict]) -> dict:
+    """Combine validated manifests (e.g. a runtime release + the model catalog)."""
+    if len(docs) == 1:
+        return docs[0]
+    merged = {"schema": SCHEMA_RELEASE_MANIFEST, "version": "+".join(d["version"] for d in docs),
+              "channel": docs[0]["channel"], "runtimes": [], "models": []}
+    for d in docs:
+        merged["runtimes"] += d.get("runtimes", [])
+        merged["models"] += d.get("models", [])
+    ids = [m["id"] for m in merged["models"]]
+    if len(ids) != len(set(ids)):
+        raise ManifestError("duplicate model ids across manifests")
+    return merged
 
 
 def load(path_or_text: str | Path, allow_file_urls: bool = False) -> dict:
@@ -122,9 +140,20 @@ def pick_runtime(doc: dict, target: str) -> dict | None:
     return None
 
 
-def pick_model(doc: dict, hardware: dict, model_id: str | None = None) -> dict | None:
-    """Choose the largest-profile model that fits the device, or the named one."""
-    models = doc.get("models", [])
+def edition_models(doc: dict, edition: str, allow_file_urls: bool = False) -> tuple[list[dict], list[dict]]:
+    """Split manifest models into (eligible for edition, excluded with reasons)."""
+    from .records import eligible
+    ok, excluded = [], []
+    for m in doc.get("models", []):
+        good, reason = eligible(m, edition, allow_file_urls)
+        (ok if good else excluded).append(m if good else {"id": m.get("id"), "reason": reason})
+    return ok, excluded
+
+
+def pick_model(doc: dict, hardware: dict, model_id: str | None = None, edition: str | None = None,
+               allow_file_urls: bool = False) -> dict | None:
+    """Choose the largest-profile model that fits the device (within an edition), or the named one."""
+    models = doc.get("models", []) if edition is None else edition_models(doc, edition, allow_file_urls)[0]
     if model_id:
         return next((m for m in models if m["id"] == model_id), None)
     total = (hardware.get("memory") or {}).get("total_mib") or 0

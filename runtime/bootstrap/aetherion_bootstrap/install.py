@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 
 from . import SCHEMA_STATE
-from .download import sha256_file
+from .download import fetch, sha256_file
 
 GGUF_MAGIC = b"GGUF"
 LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
@@ -231,3 +231,24 @@ def discover_existing(layout: Layout, environ: dict | None = None, probe_ports=(
     for port in probe_ports:
         found["listening"].append(probe_openai_models(f"http://127.0.0.1:{port}/v1/models"))
     return found
+
+
+def install_legal_files(layout: Layout, model: dict) -> dict:
+    """Place the verified license text and a NOTICE next to the model file."""
+    from .records import notice_file_text
+    rec = model["record"]
+    base = layout.models / model["sha256"]
+    lic_path = base.with_name(base.name + ".LICENSE.txt")
+    lic = rec["license"]
+    if not lic_path.exists():
+        fetch([lic["text_url"]], lic_path, lic["text_sha256"], _license_size(lic), retries=2)
+    notice_path = base.with_name(base.name + ".NOTICE.txt")
+    notice_path.write_text(notice_file_text(model), encoding="utf-8")
+    return {"license": str(lic_path), "notice": str(notice_path)}
+
+
+def _license_size(lic: dict) -> int:
+    size = lic.get("text_size")
+    if not isinstance(size, int) or size <= 0:
+        raise RuntimeError("record.license.text_size is required to verify the license text")
+    return size

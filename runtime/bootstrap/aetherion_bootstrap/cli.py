@@ -19,7 +19,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, download, hardware, install, manifest, service, units
+from . import __version__, download, hardware, install, manifest, records, service, units
 
 DEFAULT_UPSTREAM_PORT = 18080   # llama-server, loopback, API-key protected, no browser CORS
 DEFAULT_GATEWAY_PORT = 8796     # browser-facing gateway, loopback, origin allowlist + token
@@ -47,17 +47,19 @@ def cmd_discover(args) -> int:
 
 
 def _plan(args, layout):
-    doc = manifest.load(args.manifest, allow_file_urls=args.allow_file_urls)
+    doc = manifest.merge([manifest.load(m, allow_file_urls=args.allow_file_urls) for m in args.manifest])
     hw = hardware.detect(layout.home)
     rt = manifest.pick_runtime(doc, hw["target"])
-    model = manifest.pick_model(doc, hw, args.model)
+    model = manifest.pick_model(doc, hw, args.model, edition=args.edition, allow_file_urls=args.allow_file_urls)
     return doc, hw, rt, model
 
 
 def cmd_plan(args) -> int:
     layout = _layout(args)
     doc, hw, rt, model = _plan(args, layout)
+    eligible, excluded = manifest.edition_models(doc, args.edition, args.allow_file_urls)
     _print({
+        "edition": args.edition, "eligible_models": [m["id"] for m in eligible], "excluded_models": excluded,
         "manifest_version": doc["version"], "channel": doc["channel"], "target": hw["target"],
         "profile": hw["profile"], "runtime": rt and {k: rt[k] for k in ("target", "size", "sha256")},
         "model": model and {k: model.get(k) for k in ("id", "base_model", "quantization", "size", "sha256", "license")},
@@ -72,11 +74,24 @@ def cmd_install(args) -> int:
     if not rt:
         print(f"No runtime for target {hw['target']} in manifest {doc['version']}", file=sys.stderr)
         return 3
+    if args.edition == "research" and not args.acknowledge_research_use:
+        print("The Research Edition is opt-in and licensed for non-commercial research/evaluation only.\n"
+              f"Re-run with --edition research --acknowledge-research-use to confirm:\n  {records.RESEARCH_ACK}",
+              file=sys.stderr)
+        return 4
     if not model:
-        print("No model in the manifest fits this device (see `plan`).", file=sys.stderr)
+        _, excluded = manifest.edition_models(doc, args.edition, args.allow_file_urls)
+        print(f"No release-eligible {args.edition} model in the manifest fits this device (see `plan`).", file=sys.stderr)
+        for item in excluded:
+            print(f"  excluded {item['id']}: {item['reason']}", file=sys.stderr)
+        return 3
+    ok, reason = records.eligible(model, args.edition, args.allow_file_urls)
+    if not ok:  # defence in depth (pick_model already filters)
+        print(f"Refusing to install: {reason}", file=sys.stderr)
         return 3
     lic = model["license"]
-    if lic.get("requires_acceptance") and args.accept_license != lic["id"]:
+    research_ack = args.edition == "research" and args.acknowledge_research_use
+    if lic.get("requires_acceptance") and args.accept_license != lic["id"] and not research_ack:
         print(f"Model {model['id']} is licensed under {lic['id']} ({lic.get('url', 'no url')}). "
               f"Re-run with --accept-license {lic['id']} after reading it.", file=sys.stderr)
         return 4
@@ -88,11 +103,15 @@ def cmd_install(args) -> int:
     model_path = layout.model_path(model["sha256"])
     ev_model = download.fetch(model["urls"], model_path, model["sha256"], model["size"],
                               progress=_progress if sys.stderr.isatty() else None)
+    legal = install.install_legal_files(layout, model)
     install.write_secret(layout.upstream_key)
     install.write_secret(layout.gateway_token)
-    slot = {"manifest_version": doc["version"], "runtime_target": rt["target"], "runtime_sha256": rt["sha256"],
+    slot = {"edition": args.edition, "license_id": model["record"]["license"]["id"],
+            "license_file": legal["license"], "notice_file": legal["notice"],
+            "research_acknowledged_at": int(__import__("time").time()) if args.edition == "research" else None,"manifest_version": doc["version"], "runtime_target": rt["target"], "runtime_sha256": rt["sha256"],
             "runtime_bin": str(binary), "model_id": model["id"], "model_sha256": model["sha256"],
-            "model_size": model["size"], "model_path": str(model_path), "ctx_size": model.get("context_default", 2048)}
+            "model_size": model["size"], "model_path": str(model_path), "ctx_size": model.get("context_default", 2048),
+            "chat_template": model.get("chat_template")}
     state = install.activate(layout, slot)
     result = {"installed": slot, "runtime_download": ev_rt, "model_download": ev_model,
               "rollback_available": bool(state.get("previous"))}
@@ -128,12 +147,17 @@ def _current(layout):
 
 
 def _start_upstream(args, layout, cur):
+    model_path = Path(cur["model_path"])
+    if not model_path.is_file() or model_path.stat().st_size != cur["model_size"] or \
+            download.sha256_file(model_path) != cur["model_sha256"]:
+        return {"ready": False, "reason": "installed model bytes do not match the recorded SHA-256", "model_verified": False}
     hw = hardware.detect(layout.home)
     timeout = args.timeout or service.readiness_timeout(cur["model_size"], hw["memory"].get("total_mib"),
                                                         hw.get("cpu_count"))
     return service.start(Path(cur["runtime_bin"]), Path(cur["model_path"]), args.upstream_port,
                          layout.upstream_key, layout.logs / "llama-server.log", layout.run / "llama-server.pid",
-                         timeout, ctx_size=cur.get("ctx_size", 2048), threads=args.threads)
+                         timeout, ctx_size=cur.get("ctx_size", 2048), threads=args.threads,
+                         extra=["--chat-template", cur["chat_template"]] if cur.get("chat_template") else None) | {"model_verified": True}
 
 
 def cmd_start(args) -> int:
@@ -207,7 +231,11 @@ def cmd_serve(args) -> int:
     gw = GatewayState(port=args.gateway_port, upstream_port=args.upstream_port, upstream_key=key,
                       owner_token=install.write_secret(layout.gateway_token),
                       allowed_origins=_origins(args, layout),
-                      tokens_per_second=test.get("predicted_per_second"))
+                      tokens_per_second=test.get("predicted_per_second"),
+                      acceptance={"model_verified": res.get("model_verified", False),
+                                  "listed_models": res.get("model_ids"),
+                                  "self_test_passed": bool(test.get("passed")),
+                                  "edition": cur.get("edition"), "model_sha256": cur.get("model_sha256")})
     server = serve(gw)
     print(json.dumps({"event": "serving", "gateway": f"http://127.0.0.1:{gw.port}", "upstream_port": args.upstream_port,
                       "allowed_origins": sorted(gw.allowed), "self_test": test}), flush=True)
@@ -244,11 +272,16 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(func=cmd_discover)
     for name, func in (("plan", cmd_plan), ("install", cmd_install)):
         s = sub.add_parser(name)
-        s.add_argument("--manifest", required=True)
+        s.add_argument("--manifest", required=True, action="append",
+                       help="release manifest (repeatable: runtime release + model catalog)")
         s.add_argument("--model")
+        s.add_argument("--edition", choices=records.EDITIONS, default="community",
+                       help="community (default, permissive licenses) | research (opt-in, non-commercial) | genesis (reserved)")
         s.add_argument("--allow-file-urls", action="store_true", help="tests only: accept file:// artifact URLs")
         if name == "install":
             s.add_argument("--accept-license")
+            s.add_argument("--acknowledge-research-use", action="store_true",
+                           help="required with --edition research: non-commercial research/evaluation use only")
             s.add_argument("--verify", action="store_true",
                            help="load the new install and run a real generation; roll back on failure")
             s.add_argument("--upstream-port", type=int, default=DEFAULT_UPSTREAM_PORT)
@@ -275,6 +308,6 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (manifest.ManifestError, download.DownloadError, RuntimeError, ValueError) as exc:
+    except (manifest.ManifestError, records.RecordError, download.DownloadError, RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
