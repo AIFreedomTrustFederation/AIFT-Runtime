@@ -27,6 +27,7 @@ import org.aift.aetherion.core.Gateway;
 import org.aift.aetherion.core.Loopback;
 import org.aift.aetherion.core.Model;
 import org.aift.aetherion.core.Provisioner;
+import org.aift.aetherion.core.Readiness;
 import org.aift.aetherion.core.RuntimeState;
 import org.aift.aetherion.core.SupervisedRuntime;
 import org.aift.aetherion.core.Supervisor;
@@ -47,6 +48,7 @@ public final class AetherionService extends Service {
     static final java.util.List<String> ORIGINS = Arrays.asList("https://aifreedomtrust.com", "https://www.aifreedomtrust.com");
     static final long IDLE_UNLOAD_MS = 10 * 60 * 1000L;
     static final long READY_TIMEOUT_MS = 180_000L;
+    static final long MAX_DEFERRED_START_MS = 30 * 60 * 1000L;
     private static final String CHANNEL = "aetherion-runtime";
     private static final String PAIRING_CHANNEL = "aetherion-pairing";
 
@@ -68,6 +70,8 @@ public final class AetherionService extends Service {
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile SupervisedRuntime runtime;
     private volatile Gateway gateway;
+    private volatile Readiness waiting;
+    private volatile java.util.concurrent.ScheduledFuture<?> retry;
     private volatile boolean cancelDownload;
 
     @Override
@@ -252,14 +256,38 @@ public final class AetherionService extends Service {
         String why = r.ensureLoaded();
         sync();
         if (why != null) {
-            if (r.supervisor().state() == RuntimeState.IDLE || r.supervisor().state() == RuntimeState.LOADING) {
+            if (Readiness.isResourceRefusal(why)) {
+                deferStart(why);
+            } else if (r.supervisor().state() == RuntimeState.IDLE || r.supervisor().state() == RuntimeState.LOADING) {
                 set(RuntimeState.DEGRADED, why);
             }
             return false;
         }
+        waiting = null;
         STATUS.tokensPerSecond = r.tokensPerSecond();
         set(RuntimeState.READY, "model loaded, verified and answering on this device");
         return true;
+    }
+
+    /** Deferred startup: re-check at 5, 8, 13, 21, 34, 55, then 60 s for up to 30 minutes. */
+    private void deferStart(String why) {
+        long now = System.currentTimeMillis();
+        if (waiting == null) waiting = new Readiness(now, MAX_DEFERRED_START_MS);
+        long d = waiting.nextDelaySeconds(now);
+        if (d < 0) {
+            waiting = null;
+            set(RuntimeState.DEGRADED, "stopped waiting after 30 minutes: " + why + ". Start again when the phone has more free memory.");
+            return;
+        }
+        set(RuntimeState.DEGRADED, "waiting for resources (check " + waiting.attempts() + ", next in " + d + " s): " + why);
+        retry = worker.schedule(this::startRuntime, d, TimeUnit.SECONDS);
+    }
+
+    private void cancelDeferred() {
+        java.util.concurrent.ScheduledFuture<?> f = retry;
+        if (f != null) f.cancel(false);
+        retry = null;
+        waiting = null;
     }
 
     /** A request loads the model automatically if it is idle (same path the gateway uses). */
@@ -300,6 +328,7 @@ public final class AetherionService extends Service {
     }
 
     private void unload(String why) {
+        cancelDeferred();
         SupervisedRuntime r = runtime;
         if (r != null) r.supervisor().unload(why);
         Gateway g = gateway;

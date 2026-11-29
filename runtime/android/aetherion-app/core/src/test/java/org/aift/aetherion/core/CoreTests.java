@@ -35,6 +35,7 @@ public final class CoreTests {
         run("runtime state transitions", CoreTests::states);
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
+        run("deferred startup schedule matches resources.readiness_delays", CoreTests::readiness);
         run("origin allowlist parsing (port of gateway.parse_origin)", CoreTests::origins);
         run("gateway meets the aetherion-gateway/1 contract (tests/gateway_contract.py)", () -> gatewayContract(fakeServer, contract));
         run("gateway lifecycle: idle reload on request, memory refusal, crash recovery", () -> gatewayLifecycle(fakeServer));
@@ -276,6 +277,25 @@ public final class CoreTests {
         check(pid > 0, "owned pid known");
         ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
         for (int i = 0; i < 50 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false); i++) Thread.sleep(100);
+    }
+
+    static void readiness() {
+        Readiness r = new Readiness(0, 60_000);
+        List<Long> got = new ArrayList<>();
+        long t = 0;
+        long d;
+        while ((d = r.nextDelaySeconds(t)) >= 0) {
+            got.add(d);
+            t += d * 1000;
+        }
+        eq(Arrays.asList(5L, 8L, 13L, 21L, 13L), got, "same bounded schedule as the Python harness test");
+        Readiness long_ = new Readiness(0, 3_600_000);
+        List<Long> first = new ArrayList<>();
+        for (int i = 0; i < 9; i++) first.add(long_.nextDelaySeconds(0));
+        eq(Arrays.asList(5L, 8L, 13L, 21L, 34L, 55L, 60L, 60L, 60L), first, "Fibonacci then 60 s");
+        check(Readiness.isResourceRefusal("insufficient memory headroom: need 2048"), "memory retried");
+        check(Readiness.isResourceRefusal("device is too hot to load the model"), "thermal retried");
+        check(!Readiness.isResourceRefusal("installed model failed SHA-256 verification"), "integrity not retried");
     }
 
     static void origins() {
