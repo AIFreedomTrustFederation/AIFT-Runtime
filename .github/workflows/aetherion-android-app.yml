@@ -160,6 +160,8 @@ jobs:
           done
           # Test-only signature: the runner's throwaway debug certificate, verified by fingerprint.
           certs="$("$bt/apksigner" verify --print-certs "$dbg")"
+          # Public metadata of the runner's throwaway debug certificate (no key material).
+          grep -E '^Signer' <<<"$certs" | sed 's/^/apksigner: /' >&2 || true
           grep -Eq "^Signer #1 certificate DN: .*CN=Android Debug" <<<"$certs"
           fp="$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
           ANDROID_HOME="$ANDROID_HOME" runtime/android/signing/verify-apk.sh "$dbg" "$fp"
