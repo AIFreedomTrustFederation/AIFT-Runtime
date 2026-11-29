@@ -115,6 +115,32 @@ class UpdateDoctorTests(unittest.TestCase):
         self.assertEqual(st["history"][-1]["event"], "doctor-repair")
         self.assertTrue(damaged.exists(), "damaged files are kept for inspection, never deleted")
 
+    def test_same_runtime_update_keeps_distinct_verified_executables(self):
+        r = self.cli("install", *self.manifests(self.good_rt, self.catalog("one")), "--verify")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        original = self.state()["current"]
+        original_binary = Path(original["runtime_bin"])
+        self.assertEqual(sha(original_binary), original["runtime_binary_sha256"])
+        r = self.cli("update", *self.manifests(self.good_rt, self.catalog("two")))
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        st = self.state()
+        new_binary = Path(st["current"]["runtime_bin"])
+        self.assertNotEqual(original_binary, new_binary)
+        self.assertEqual(st["previous"], original)
+        self.assertEqual(sha(original_binary), original["runtime_binary_sha256"])
+        self.assertEqual(sha(new_binary), st["current"]["runtime_binary_sha256"])
+        # Keep executable permissions and file length while altering the bytes.
+        data = bytearray(new_binary.read_bytes())
+        data[-1] ^= 1
+        new_binary.write_bytes(data)
+        r = self.cli("doctor")
+        rep = json.loads(r.stdout)
+        self.assertEqual(r.returncode, 8)
+        self.assertIn("runtime binary bytes", " ".join(rep["current"]["problems"]))
+        self.assertTrue(rep["previous"]["ok"])
+        self.assertTrue(new_binary.exists())
+        self.assertEqual(self.state()["current"], st["current"])
+
     def test_failed_update_keeps_the_current_installation(self):
         r = self.cli("install", *self.manifests(self.good_rt, self.catalog("one")), "--verify")
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
