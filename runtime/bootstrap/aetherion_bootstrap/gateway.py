@@ -32,6 +32,9 @@ MAX_BODY = 1024 * 1024
 PAIR_CODE_TTL = 120
 PAIR_MAX_ATTEMPTS = 5
 SESSION_TTL = 30 * 24 * 3600
+MAX_PENDING_PAIRS = 64
+MAX_ACTIVE_SESSIONS = 128
+PAIR_REQUEST_INTERVAL = 2
 PROXIED = {("GET", "/v1/models"), ("POST", "/v1/chat/completions")}
 
 
@@ -55,6 +58,7 @@ class GatewayState:
         self.tps = tokens_per_second
         self.sessions: dict[str, dict] = {}
         self.pending: dict[str, dict] = {}
+        self.last_pair_request: dict[str, float] = {}
         self.lock = threading.Lock()
         self.announce = announce or (lambda msg: print(msg, file=sys.stderr, flush=True))
 
@@ -71,12 +75,28 @@ class GatewayState:
                 return False
             return sess["origin"] == origin
 
-    def start_pairing(self, origin: str) -> dict:
+    def revoke_session(self, token: str | None, origin: str | None) -> bool:
+        if not token or not origin:
+            return False
+        with self.lock:
+            digest = _h(token)
+            session = self.sessions.get(digest)
+            if not session or session['origin'] != origin or session['expires'] <= time.time():
+                return False
+            del self.sessions[digest]
+            return True
+
+    def start_pairing(self, origin: str) -> dict | None:
         code = f"{secrets.randbelow(10 ** 6):06d}"
         pairing_id = secrets.token_urlsafe(12)
         with self.lock:
-            self.pending = {k: v for k, v in self.pending.items() if v["expires"] > time.time()}
-            self.pending[pairing_id] = {"code": code, "origin": origin, "expires": time.time() + PAIR_CODE_TTL,
+            now = time.time()
+            self.pending = {k: v for k, v in self.pending.items() if v["expires"] > now}
+            self.last_pair_request = {k: v for k, v in self.last_pair_request.items() if now - v < PAIR_REQUEST_INTERVAL}
+            if origin in self.last_pair_request or len(self.pending) >= MAX_PENDING_PAIRS:
+                return None
+            self.last_pair_request[origin] = now
+            self.pending[pairing_id] = {"code": code, "origin": origin, "expires": now + PAIR_CODE_TTL,
                                         "attempts": 0}
         self.announce(f"[aetherion] Pairing request from {origin}. Code: {code} (valid {PAIR_CODE_TTL}s). "
                       "Enter it only if you started this pairing yourself.")
@@ -95,6 +115,9 @@ class GatewayState:
             if not hmac.compare_digest(rec["code"], str(code)):
                 return None
             self.pending.pop(pairing_id, None)
+            self.sessions = {k: v for k, v in self.sessions.items() if v["expires"] > time.time()}
+            if len(self.sessions) >= MAX_ACTIVE_SESSIONS:
+                return None
             token = secrets.token_urlsafe(32)
             self.sessions[_h(token)] = {"origin": origin, "expires": time.time() + SESSION_TTL}
             return token
@@ -151,11 +174,22 @@ def make_handler(state: GatewayState):
             return auth[7:].strip() if auth.startswith("Bearer ") else None
 
         def _read_body(self):
-            length = int(self.headers.get("Content-Length") or 0)
+            lengths = self.headers.get_all("Content-Length") or []
+            if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
+                raise ValueError("exactly one Content-Length is required; transfer encoding is unsupported")
+            value = lengths[0]
+            if not value.isascii() or not value.isdecimal() or len(value) > 10:
+                raise ValueError("invalid Content-Length")
+            length = int(value)
             if length > MAX_BODY:
                 raise ValueError("request body too large")
             raw = self.rfile.read(length) if length else b""
-            return json.loads(raw or b"{}")
+            if len(raw) != length:
+                raise ValueError("incomplete body")
+            body = json.loads(raw or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("JSON object required")
+            return body
 
         # --- verbs --------------------------------------------------------
         def do_OPTIONS(self):
@@ -165,7 +199,7 @@ def make_handler(state: GatewayState):
             self.send_response(204)
             self._cors(origin)
             if origin:
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
                 self.send_header("Access-Control-Max-Age", "600")
                 if self.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
@@ -191,18 +225,36 @@ def make_handler(state: GatewayState):
                 return
             try:
                 body = self._read_body()
-            except (ValueError, json.JSONDecodeError) as exc:
-                return self._send(400, {"error": str(exc)}, origin)
+            except (ValueError, UnicodeError):
+                self.close_connection = True
+                return self._send(400, {"error": "invalid request body"}, origin)
             if self.path == "/aetherion/v1/pair/start":
                 if not origin:
                     return self._send(400, {"error": "pairing is for browser origins"}, origin)
-                return self._send(200, state.start_pairing(origin), origin)
+                pairing = state.start_pairing(origin)
+                if pairing is None:
+                    return self._send(429, {"error": "pairing temporarily limited"}, origin, {"Retry-After": str(PAIR_REQUEST_INTERVAL)})
+                return self._send(200, pairing, origin)
             if self.path == "/aetherion/v1/pair/complete":
                 token = state.complete_pairing(origin or "", str(body.get("pairing_id", "")), str(body.get("code", "")))
                 if not token:
                     return self._send(403, {"error": "pairing failed"}, origin)
                 return self._send(200, {"token": token, "expires_in": SESSION_TTL}, origin)
             return self._authed_proxy("POST", origin, body)
+
+        def do_DELETE(self):
+            ok, origin = self._gate()
+            if not ok:
+                return
+            self.close_connection = True
+            if self.path != "/aetherion/v1/pair":
+                return self._send(404, {"error": "not found"}, origin)
+            if not state.revoke_session(self._token(), origin):
+                return self._send(401, {"error": "unauthorized"}, origin)
+            self.send_response(204)
+            self._cors(origin)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
 
         # --- proxy --------------------------------------------------------
         def _upstream_ready(self):
@@ -228,8 +280,10 @@ def make_handler(state: GatewayState):
             max_tokens = state.max_tokens_cap
             stream = False
             if body is not None:
-                requested = body.get("max_tokens") or body.get("max_completion_tokens") or state.max_tokens_cap
-                max_tokens = max(1, min(int(requested), state.max_tokens_cap))
+                requested = body.get("max_tokens", body.get("max_completion_tokens", state.max_tokens_cap))
+                if type(requested) is not int or requested <= 0 or type(body.get("stream", False)) is not bool:
+                    return self._send(400, {"error": "invalid generation options"}, origin)
+                max_tokens = min(requested, state.max_tokens_cap)
                 body["max_tokens"] = max_tokens
                 body.pop("max_completion_tokens", None)
                 stream = bool(body.get("stream"))
