@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 
 from . import __version__, calibration, download, hardware, install, manifest, records, resources, service, units
@@ -119,8 +122,12 @@ def cmd_install(args) -> int:
     layout.ensure()
     archive = layout.runtimes / f"{rt['sha256']}.{rt['format']}"
     ev_rt = download.fetch(rt["urls"], archive, rt["sha256"], rt["size"])
-    rt_dir = layout.runtimes / f"{doc['version']}-{rt['target']}"
+    # Never extract over a current/previous slot, even for an unchanged runtime archive.
+    # Keep failed candidates for inspection; the active pointer is changed only after verification.
+    stage = Path(tempfile.mkdtemp(prefix="candidate-", dir=layout.runtimes))
+    rt_dir = stage / "runtime"
     binary = install.unpack_runtime(archive, rt["format"], rt_dir, rt["entrypoint"])
+    binary_sha256 = download.sha256_file(binary)
     model_path = layout.model_path(model["sha256"])
     ev_model = download.fetch(model["urls"], model_path, model["sha256"], model["size"],
                               progress=_progress if sys.stderr.isatty() else None)
@@ -130,7 +137,7 @@ def cmd_install(args) -> int:
     slot = {"edition": args.edition, "license_id": model["record"]["license"]["id"],
             "license_file": legal["license"], "notice_file": legal["notice"],
             "research_acknowledged_at": int(__import__("time").time()) if args.edition == "research" else None,"manifest_version": doc["version"], "runtime_target": rt["target"], "runtime_sha256": rt["sha256"],
-            "runtime_bin": str(binary), "model_id": model["id"], "model_sha256": model["sha256"],
+            "runtime_bin": str(binary), "runtime_binary_sha256": binary_sha256, "model_id": model["id"], "model_sha256": model["sha256"],
             "model_size": model["size"], "model_path": str(model_path),
             "ctx_size": args._decision["estimate"]["ctx_size"], "resources": model.get("resources"),
             "min_ram_mib": model["min_hardware"]["ram_mib"],
@@ -259,6 +266,98 @@ def _record_tps(layout, test, slot=None, peak_rss=None, actual_context=None, ava
         install.write_state(layout, state)
 
 
+def slot_health(slot: dict | None) -> dict:
+    """Integrity of one installed slot: model bytes (size + SHA-256), runtime binary, licence file."""
+    if not slot:
+        return {"present": False, "ok": False, "problems": ["no slot recorded"]}
+    problems = []
+    model = Path(slot.get("model_path") or "")
+    if not model.is_file():
+        problems.append(f"model file missing: {model}")
+    elif model.stat().st_size != slot.get("model_size"):
+        problems.append(f"model size {model.stat().st_size} != recorded {slot.get('model_size')}")
+    elif download.sha256_file(model) != slot.get("model_sha256"):
+        problems.append("model bytes do not match the recorded SHA-256")
+    binary = Path(slot.get("runtime_bin") or "")
+    if not binary.is_file():
+        problems.append(f"runtime binary missing: {binary}")
+    elif not os.access(binary, os.X_OK):
+        problems.append(f"runtime binary not executable: {binary}")
+    elif not slot.get("runtime_binary_sha256"):
+        problems.append("runtime binary digest not recorded; reinstall with verification")
+    elif download.sha256_file(binary) != slot["runtime_binary_sha256"]:
+        problems.append("runtime binary bytes do not match the recorded SHA-256")
+    lic = slot.get("license_file")
+    if lic and not Path(lic).is_file():
+        problems.append(f"licence file missing: {lic}")
+    return {"present": True, "ok": not problems, "model_id": slot.get("model_id"),
+            "model_sha256": slot.get("model_sha256"), "runtime_sha256": slot.get("runtime_sha256"), "problems": problems}
+
+
+def _runtime_running(layout, upstream_port: int) -> bool:
+    return (service.owned_process_alive(layout.run / "llama-server.pid")
+            or service.owned_process_alive(layout.run / "llama-server-verify.pid")
+            or not service.port_free(upstream_port))
+
+
+def _doctor(args, layout, repair: bool) -> tuple[dict, int]:
+    state = install.read_state(layout)
+    report = {"current": slot_health(state.get("current")), "previous": slot_health(state.get("previous"))}
+    if report["current"]["ok"]:
+        report["status"] = "healthy"
+        return report, 0
+    if not state.get("current"):
+        report["status"] = "not installed"
+        report["action"] = "run `install` (see runtime/bootstrap/README.md)"
+        return report, 3
+    report["status"] = "current installation is damaged"
+    if not repair:
+        report["action"] = ("`doctor --repair` would switch back to the previous installation, which verifies"
+                            if report["previous"]["ok"] else "reinstall with `install --verify`; no healthy previous slot")
+        return report, 8
+    if not report["previous"]["ok"]:
+        report["action"] = "reinstall with `install --verify`; no healthy previous slot (nothing was changed or deleted)"
+        return report, 8
+    if _runtime_running(layout, args.upstream_port):
+        report["action"] = "stop the running runtime first; doctor never stops it (nothing was changed)"
+        return report, 9
+    install.rollback(layout)
+    state = install.read_state(layout)
+    state.setdefault("history", []).append({"at": int(time.time()), "event": "doctor-repair",
+                                            "damaged": report["current"]["problems"]})
+    state["history"] = state["history"][-20:]
+    install.write_state(layout, state)
+    report["status"] = "repaired"
+    report["action"] = (f"switched to the previous installation ({report['previous']['model_id']}); the damaged files were "
+                        "kept for inspection")
+    return report, 0
+
+
+def cmd_doctor(args) -> int:
+    report, rc = _doctor(args, _layout(args), args.repair)
+    _print(report)
+    return rc
+
+
+def cmd_update(args) -> int:
+    """Install what the manifests now choose for this device, always with --verify (kept on failure)."""
+    layout = _layout(args)
+    cur = install.read_state(layout).get("current")
+    if not cur:
+        print("Nothing is installed yet; use `install`.", file=sys.stderr)
+        return 3
+    doc, hw, rt, model = _plan(args, layout)
+    if (rt and model and model["sha256"] == cur.get("model_sha256")
+            and rt["sha256"] == cur.get("runtime_sha256") and slot_health(cur)["ok"]):
+        _print({"update": "up-to-date", "model": model["id"], "model_sha256": model["sha256"],
+                "runtime_sha256": rt["sha256"], "manifest_version": doc["version"]})
+        return 0
+    if _runtime_running(layout, args.upstream_port):
+        print("The runtime is running; stop it first (update never stops it). Nothing was changed.", file=sys.stderr)
+        return 9
+    args.verify = True  # an update is only activated after a real load + generation
+    return cmd_install(args)
+
 def cmd_calibration(args) -> int:
     """Shadow-mode calibration report for the installed model (advisory; changes nothing)."""
     layout = _layout(args)
@@ -366,6 +465,14 @@ def _idle_watch(gw, stop_event) -> None:
 def cmd_serve(args) -> int:
     from .gateway import GatewayState, serve
     layout = _layout(args)
+    if getattr(args, "auto_recover", False):
+        report, rc = _doctor(args, layout, repair=True)
+        if report["status"] == "repaired":
+            print(json.dumps({"event": "auto_recovered", "action": report["action"],
+                              "damaged": report["current"]["problems"]}), flush=True)
+        elif rc != 0:
+            _print(report)
+            return rc
     cur = _current(layout)
     wait_min = getattr(args, "wait_for_resources", 0) or 0
 
@@ -465,7 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--hash-models", action="store_true", help="SHA-256 any legacy GGUF found (slow for 2 GB)")
     d.add_argument("--probe-port", type=int, action="append")
     d.set_defaults(func=cmd_discover)
-    for name, func in (("plan", cmd_plan), ("install", cmd_install)):
+    for name, func in (("plan", cmd_plan), ("install", cmd_install), ("update", cmd_update)):
         s = sub.add_parser(name)
         s.add_argument("--manifest", required=True, action="append",
                        help="release manifest (repeatable: runtime release + model catalog)")
@@ -474,7 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--edition", choices=records.EDITIONS, default="community",
                        help="community (default, permissive licenses) | research (opt-in, non-commercial) | genesis (reserved)")
         s.add_argument("--allow-file-urls", action="store_true", help="tests only: accept file:// artifact URLs")
-        if name == "install":
+        if name in ("install", "update"):
             s.add_argument("--accept-license")
             s.add_argument("--acknowledge-research-use", action="store_true",
                            help="required with --edition research: non-commercial research/evaluation use only")
@@ -498,6 +605,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="do not add the Aetherion identity system message to requests that have none")
         s.add_argument("--idle-unload-minutes", type=float, default=None,
                        help="unload the model after N idle minutes, reload on demand (default: 10 on Android, off elsewhere)")
+        s.add_argument("--auto-recover", action="store_true",
+                       help="before starting, check the installation and switch back to the previous one if the "
+                            "current one is damaged (never deletes anything)")
         s.add_argument("--wait-for-resources", type=float, default=0, metavar="MINUTES",
                        help="if memory admission refuses the start, re-check at 5, 8, 13, 21, 34, 55, then 60 s "
                             "intervals for up to MINUTES (never stops other services; default 0: fail at once)")
@@ -505,6 +615,11 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--no-default-origins", action="store_true",
                        help="do not allow the production origins (development only)")
         s.set_defaults(func=func)
+    dr = sub.add_parser("doctor", help="check the current and previous installation; --repair switches back if needed")
+    dr.add_argument("--repair", action="store_true",
+                    help="if the current installation is damaged and the previous one verifies, switch back to it")
+    dr.add_argument("--upstream-port", type=int, default=DEFAULT_UPSTREAM_PORT)
+    dr.set_defaults(func=cmd_doctor)
     cal = sub.add_parser("calibration", help="EXPERIMENTAL shadow-mode memory calibration report (changes nothing)")
     cal.set_defaults(func=cmd_calibration)
     ac = sub.add_parser("acceptance", help="device acceptance run of the installed slot; writes an evidence record")

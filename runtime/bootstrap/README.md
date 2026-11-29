@@ -28,6 +28,8 @@ $B install --manifest M.json [--accept-license ID] [--verify]
 $B serve   [--allow-origin https://example]   # foreground: llama-server + gateway (for service managers)
 $B start | status | selftest | stop | rollback
 $B unit systemd|launchd|windows # print a service definition for review
+$B update --manifest R --manifest M  # install what the manifests now choose; always verified, kept on failure
+$B doctor [--repair]             # check current + previous slots; --repair switches back to a healthy previous one
 $B acceptance [--archive F --attest] [--idle-seconds 20] [--memory-write-test]
                                 # device acceptance of the installed slot → evidence record
 ```
@@ -36,6 +38,15 @@ $B acceptance [--archive F --attest] [--idle-seconds 20] [--memory-write-test]
 kill) the gateway records it (`recovered_crashes` in `/aetherion/v1/status`), reports `idle`, and
 the next authorized model request reloads it with the same SHA-256, admission and self-test checks
 as an idle reload. Only the recorded PID running the recorded binary is ever signalled.
+
+**Updates, recovery, rollback.** `update` compares the manifests' choice for this device with the
+installed model and runtime digests; if either differs it runs `install --verify`, so the new slot
+is activated only after a real load and generation, and the current one stays active if that
+fails. `doctor` re-hashes the current and previous slots' model bytes and checks the runtime
+binary and licence file; `doctor --repair` (or `serve --auto-recover` before starting) switches
+back to the previous slot when the current one is damaged and the previous one verifies. Neither
+command stops a running runtime (they refuse with exit 9), and nothing is ever deleted: damaged
+files are kept for inspection. `rollback` remains the manual one-step switch.
 
 Device acceptance: see `runtime/android/acceptance/README.md`.
 
