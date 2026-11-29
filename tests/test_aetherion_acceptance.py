@@ -154,7 +154,7 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
     def args(self, **over):
         ns = argparse.Namespace(home=str(self.home), gateway_port=free_port(), upstream_port=free_port(),
                                 idle_seconds=4.0, origin="https://aifreedomtrust.com", archive=None, attest=False,
-                                memory_write_test=True, out=None)
+                                memory_write_test=True, out=None, wait_for_resources=0)
         for k, v in over.items():
             setattr(ns, k, v)
         return ns
@@ -256,6 +256,29 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
         self.assertIn("Nothing was launched", record["checks"][-1]["detail"])
         self.assertTrue(service.port_free(args.gateway_port) and service.port_free(args.upstream_port))
         self.assertFalse((layout.run / "llama-server.pid").exists())
+
+    def test_waiting_for_resources_is_bounded_and_recorded(self):
+        layout = install.Layout(self.home)
+        state = install.read_state(layout)
+        state["current"]["min_ram_mib"] = 10 ** 7
+        install.write_state(layout, state)
+        from unittest import mock
+        from aetherion_bootstrap import resources
+        sleeps = []
+        clock = {"t": 0.0}
+
+        real_wait = resources.wait_until_admitted
+
+        def fake_wait(attempt, deadline, **kw):
+            return real_wait(attempt, deadline, sleep=lambda d: (sleeps.append(d), clock.__setitem__("t", clock["t"] + d)),
+                                                 clock=lambda: clock["t"], on_wait=kw.get("on_wait"))
+
+        with mock.patch.object(acceptance.resources, "wait_until_admitted", fake_wait):
+            record, code = acceptance.run_acceptance(self.args(wait_for_resources=1), device=self.device(), existing_ports={})
+        self.assertEqual((record["verdict"], code), ("BLOCKED", 3))
+        self.assertEqual(sleeps, [5, 8, 13, 21, 13], "bounded by the one-minute deadline")
+        self.assertEqual(len(record["admission"]["waited"]["checks"]), 5)
+        self.assertIn("waited 60 s", record["checks"][-1]["detail"])
 
     def test_busy_port_is_blocked_not_freed(self):
         busy = self.existing.server_address[1]
