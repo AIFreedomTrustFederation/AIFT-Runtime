@@ -74,6 +74,18 @@ public final class SupervisedRuntime implements Gateway.Runtime {
     public synchronized void release() {
         inflight = Math.max(0, inflight - 1);
         lastActivity = System.currentTimeMillis();
+        if (inflight == 0) notifyAll();
+    }
+
+    /** Wait for already-admitted work to drain; a timeout does not reset the count. */
+    synchronized boolean awaitNoInflight(long timeoutMs) throws InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (inflight != 0) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) return false;
+            java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this, remaining);
+        }
+        return true;
     }
 
     /** Unload after {@code idleMs} without requests; never while a request is in flight. */
