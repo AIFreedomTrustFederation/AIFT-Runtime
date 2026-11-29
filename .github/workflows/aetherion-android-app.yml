@@ -102,6 +102,10 @@ jobs:
           curl -fsSLo gradle.zip.sha256 "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip.sha256"
           want="$(tr -d ' \n' < gradle.zip.sha256)"
           [[ "$want" =~ ^[0-9a-f]{64}$ ]]
+          # Independently published Gradle 8.14.3 binary ZIP checksum (gradle.org/release-checksums/).
+          pinned="bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531"
+          test "$want" = "$pinned" || { echo "Gradle distribution checksum differs from pinned value" >&2; exit 1; }
+          want="$pinned"
           echo "${want}  gradle.zip" | sha256sum -c -
           unzip -q gradle.zip
           echo "GRADLE=$RUNNER_TEMP/gradle-${GRADLE_VERSION}/bin/gradle" >> "$GITHUB_ENV"
