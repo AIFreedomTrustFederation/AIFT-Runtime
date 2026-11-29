@@ -137,6 +137,8 @@ public final class CoreTests {
 
     static void appId() {
         check(AppId.problems(AppId.PROPOSED).isEmpty(), "proposed id valid: " + AppId.problems(AppId.PROPOSED));
+        check(AppId.problems("com.aifreedomtrust.aetherion").isEmpty(), "recommended migration id is valid");
+        check(AppId.problems("com.aifreedomtrust.aetherion.test").isEmpty(), "its test id is valid");
         for (String bad : new String[] {"aetherion", "org.1aift.x", "org.aift.class", "org..x", "org.ai-ft.x", "org.aïft.x"}) {
             check(!AppId.problems(bad).isEmpty(), "should be invalid: " + bad);
         }

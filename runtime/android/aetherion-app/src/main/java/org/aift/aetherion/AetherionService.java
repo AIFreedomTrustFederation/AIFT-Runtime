@@ -405,7 +405,7 @@ public final class AetherionService extends Service {
 
     static String diagnostics(Context c) {
         Status s = STATUS;
-        return "{\"app\":\"org.aift.aetherion\",\"version\":\"" + BuildConfigInfo.version(c) + "\",\"device\":"
+        return "{\"app\":" + Loopback.quote(c.getPackageName()) + ",\"version\":\"" + BuildConfigInfo.version(c) + "\",\"device\":"
             + Loopback.quote(AndroidDevice.describe()) + ",\"sensors\":" + Loopback.quote(AndroidDevice.sensors(c))
             + ",\"state\":\"" + s.state + "\",\"reason\":" + Loopback.quote(String.valueOf(s.reason))
             + ",\"model\":" + Loopback.quote(String.valueOf(s.modelId)) + ",\"admission\":" + Loopback.quote(s.admission)

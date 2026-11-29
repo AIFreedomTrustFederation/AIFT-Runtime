@@ -62,6 +62,16 @@ A local build needs the Android SDK (compileSdk 35) and the runtime binary copie
   ownership **with the APK signed by the production key**. The application ID and the production
   signing key therefore become permanent together at first registration.
 
+**Migration to `com.aifreedomtrust.aetherion` (prepared, not adopted — needs the owner's explicit
+identity approval).** It matches the Federation's domain `aifreedomtrust.com` and passes the
+syntax check. Adopting it is one line, `aetherion.applicationId=com.aifreedomtrust.aetherion`; the
+CI package checks, build evidence and app diagnostics all derive the ID from that property, and the
+test build becomes `com.aifreedomtrust.aetherion.test`. The Java packages and Gradle `namespace`
+stay `org.aift.aetherion` (Android allows them to differ from the application ID), so no source
+moves. Because no production-signed build or developer-verification registration exists yet,
+switching now has no migration cost for users; after the first production release it would be a
+different app that cannot update the old one.
+
 The ID is set in one place (`gradle.properties` → `aetherion.applicationId`). Test builds use
 `org.aift.aetherion.test` so they can never upgrade or be confused with a production install.
 **Owner decision before the first production-signed build:** keep `org.aift.aetherion` (optionally
