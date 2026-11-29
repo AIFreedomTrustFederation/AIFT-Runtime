@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import re
 import secrets
 import sys
 import threading
@@ -36,6 +37,35 @@ MAX_PENDING_PAIRS = 64
 MAX_ACTIVE_SESSIONS = 128
 PAIR_REQUEST_INTERVAL = 2
 PROXIED = {("GET", "/v1/models"), ("POST", "/v1/chat/completions")}
+PROTOCOL = "aetherion-gateway/1"
+# Suffixes shared by many unrelated owners: a pattern must name the project label in front of them.
+SHARED_SUFFIXES = ("pages.dev", "workers.dev", "github.io", "netlify.app", "vercel.app", "web.app", "firebaseapp.com")
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_LABEL_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-"
+PATTERN_RE = re.compile(rf"^https://\*\.((?:{_LABEL}\.)+[a-z]{{2,63}})$")
+
+
+class OriginPattern:
+    """An explicitly configured preview pattern ``https://*.<suffix>``: exactly one DNS label, https, no port."""
+
+    def __init__(self, pattern: str):
+        m = PATTERN_RE.fullmatch(pattern) if isinstance(pattern, str) else None
+        if not m:
+            raise ValueError(f"origin pattern must look like https://*.<project>.pages.dev: {pattern!r}")
+        suffix = m.group(1)
+        if suffix in SHARED_SUFFIXES or suffix.count(".") < 1:
+            raise ValueError(f"origin pattern too broad (shared suffix): {pattern!r}")
+        self.pattern = pattern
+        self.suffix = suffix
+        self._re = re.compile(rf"^https://({_LABEL})\.{re.escape(suffix)}$")
+
+    def match(self, origin: str) -> str | None:
+        """Return a canonical copy of ``origin`` if it matches, rebuilt from constant characters."""
+        m = self._re.fullmatch(origin)
+        if not m:
+            return None
+        label = "".join(_LABEL_CHARS[_LABEL_CHARS.index(c)] for c in m.group(1))
+        return f"https://{label}.{self.suffix}"
 
 
 def _h(token: str) -> str:
@@ -45,10 +75,13 @@ def _h(token: str) -> str:
 class GatewayState:
     def __init__(self, *, port: int, upstream_port: int | None, upstream_key: str | None, owner_token: str,
                  allowed_origins: list[str], max_tokens_cap: int = 1024, tokens_per_second: float | None = None,
-                 announce=None, acceptance: dict | None = None):
+                 announce=None, acceptance: dict | None = None, allowed_origin_patterns: list[str] | None = None):
         for origin in allowed_origins:
-            if origin == "*" or not origin.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+            if (not isinstance(origin, str) or "*" in origin or origin.endswith("/")
+                    or not origin.startswith(("https://", "http://127.0.0.1", "http://localhost"))):
                 raise ValueError(f"origin not allowed in allowlist: {origin!r}")
+        # Wildcards exist only as explicitly configured OriginPattern objects (none by default).
+        self.patterns = [OriginPattern(p) for p in (allowed_origin_patterns or [])]
         self.port = port
         self.upstream_port = upstream_port
         self.upstream_key = upstream_key
@@ -65,6 +98,19 @@ class GatewayState:
         self.last_pair_request: dict[str, float] = {}
         self.lock = threading.Lock()
         self.announce = announce or (lambda msg: print(msg, file=sys.stderr, flush=True))
+
+    def canonical_origin(self, origin: str | None) -> str | None:
+        """The allowlisted spelling of ``origin`` (exact entry or explicit pattern match), else None."""
+        if not origin:
+            return None
+        exact = self.allowed_map.get(origin)
+        if exact:
+            return exact
+        for pattern in self.patterns:
+            canonical = pattern.match(origin)
+            if canonical:
+                return canonical
+        return None
 
     # --- auth -------------------------------------------------------------
     def authorized(self, token: str | None, origin: str | None) -> bool:
@@ -143,7 +189,7 @@ def make_handler(state: GatewayState):
             return self.headers.get("Origin")
 
         def _cors(self, origin):
-            canonical = state.allowed_map.get(origin) if origin else None
+            canonical = state.canonical_origin(origin)
             if canonical:
                 self.send_header("Access-Control-Allow-Origin", canonical)
                 self.send_header("Vary", "Origin")
@@ -165,14 +211,14 @@ def make_handler(state: GatewayState):
             """Return (ok, origin). Rejects bad Host and non-allowlisted origins."""
             if self.headers.get("Host", "") not in allowed_hosts:
                 self.close_connection = True
-                self._send(421, {"error": "host not allowed"})
+                self._send(421, {"error": "host not allowed", "code": "host_not_allowed"})
                 return False, None
             origin = self._origin()
-            if origin is not None and origin not in state.allowed:
+            if origin is not None and state.canonical_origin(origin) is None:
                 self.close_connection = True
-                self._send(403, {"error": "origin not allowed"})
+                self._send(403, {"error": "origin not allowed", "code": "origin_not_allowed"})
                 return False, None
-            return True, origin
+            return True, (state.canonical_origin(origin) if origin is not None else None)
 
         def _token(self):
             auth = self.headers.get("Authorization", "")
@@ -223,7 +269,7 @@ def make_handler(state: GatewayState):
                 # "ready" requires live health AND startup acceptance (verified model bytes,
                 # authenticated model listing, one real generation); health alone is only "live".
                 st = "ready" if (live and accepted) else ("live" if live else "offline")
-                return self._send(200, {"service": "aetherion-gateway", "protocol": "aetherion-gateway/1",
+                return self._send(200, {"service": "aetherion-gateway", "protocol": PROTOCOL,
                                         "version": __version__, "state": st, "health": live,
                                         "accepted": accepted, "edition": acc.get("edition"),
                                         "authorized": state.authorized(self._token(), origin),
@@ -238,18 +284,18 @@ def make_handler(state: GatewayState):
                 body = self._read_body()
             except (ValueError, UnicodeError):
                 self.close_connection = True
-                return self._send(400, {"error": "invalid request body"}, origin)
+                return self._send(400, {"error": "invalid request body", "code": "invalid_request"}, origin)
             if self.path == "/aetherion/v1/pair/start":
                 if not origin:
-                    return self._send(400, {"error": "pairing is for browser origins"}, origin)
+                    return self._send(400, {"error": "pairing is for browser origins", "code": "origin_required"}, origin)
                 pairing = state.start_pairing(origin)
                 if pairing is None:
-                    return self._send(429, {"error": "pairing temporarily limited"}, origin, {"Retry-After": str(PAIR_REQUEST_INTERVAL)})
+                    return self._send(429, {"error": "pairing temporarily limited", "code": "pairing_rate_limited"}, origin, {"Retry-After": str(PAIR_REQUEST_INTERVAL)})
                 return self._send(200, pairing, origin)
             if self.path == "/aetherion/v1/pair/complete":
                 token = state.complete_pairing(origin or "", str(body.get("pairing_id", "")), str(body.get("code", "")))
                 if not token:
-                    return self._send(403, {"error": "pairing failed"}, origin)
+                    return self._send(403, {"error": "pairing failed", "code": "pairing_failed"}, origin)
                 return self._send(200, {"token": token, "expires_in": SESSION_TTL}, origin)
             return self._authed_proxy("POST", origin, body)
 
@@ -259,9 +305,9 @@ def make_handler(state: GatewayState):
                 return
             self.close_connection = True
             if self.path != "/aetherion/v1/pair":
-                return self._send(404, {"error": "not found"}, origin)
+                return self._send(404, {"error": "not found", "code": "not_found"}, origin)
             if not state.revoke_session(self._token(), origin):
-                return self._send(401, {"error": "unauthorized"}, origin)
+                return self._send(401, {"error": "unauthorized", "code": "unauthorized"}, origin)
             self.send_response(204)
             self._cors(origin)
             self.send_header("Cache-Control", "no-store")
@@ -282,18 +328,18 @@ def make_handler(state: GatewayState):
 
         def _authed_proxy(self, method, origin, body=None):
             if (method, self.path) not in PROXIED:
-                return self._send(404, {"error": "not found"}, origin)
+                return self._send(404, {"error": "not found", "code": "not_found"}, origin)
             if not state.authorized(self._token(), origin):
-                return self._send(401, {"error": "unauthorized"}, origin, {"WWW-Authenticate": "Bearer"})
+                return self._send(401, {"error": "unauthorized", "code": "unauthorized"}, origin, {"WWW-Authenticate": "Bearer"})
             if not state.upstream_port:
-                return self._send(503, {"error": "aetherion runtime offline"}, origin)
+                return self._send(503, {"error": "aetherion runtime offline", "code": "runtime_offline"}, origin)
             payload = None
             max_tokens = state.max_tokens_cap
             stream = False
             if body is not None:
                 requested = body.get("max_tokens", body.get("max_completion_tokens", state.max_tokens_cap))
                 if type(requested) is not int or requested <= 0 or type(body.get("stream", False)) is not bool:
-                    return self._send(400, {"error": "invalid generation options"}, origin)
+                    return self._send(400, {"error": "invalid generation options", "code": "invalid_generation_options"}, origin)
                 max_tokens = min(requested, state.max_tokens_cap)
                 body["max_tokens"] = max_tokens
                 body.pop("max_completion_tokens", None)
@@ -306,8 +352,8 @@ def make_handler(state: GatewayState):
                 conn.request(method, self.path, body=payload, headers=headers)
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException):
-                return self._send(504, {"error": "aetherion runtime did not respond in time"}, origin)
-            if not stream:
+                return self._send(504, {"error": "aetherion runtime did not respond in time", "code": "runtime_timeout"}, origin)
+            if not stream or resp.status != 200:  # upstream errors are always plain JSON
                 data = resp.read(16 * 1024 * 1024)
                 self.send_response(resp.status)
                 self._cors(origin)
