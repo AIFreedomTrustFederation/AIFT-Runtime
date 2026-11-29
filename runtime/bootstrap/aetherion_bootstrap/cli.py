@@ -67,6 +67,7 @@ def cmd_plan(args) -> int:
         "profile": hw["profile"], "runtime": rt and {k: rt[k] for k in ("target", "size", "sha256")},
         "model": model and {k: model.get(k) for k in ("id", "base_model", "quantization", "size", "sha256", "license")},
         "fits": bool(rt and model),
+        "launch_admission": manifest.launch_admission(model, hw) if model else None,
     })
     return 0 if (rt and model) else 3
 
@@ -114,10 +115,11 @@ def cmd_install(args) -> int:
             "research_acknowledged_at": int(__import__("time").time()) if args.edition == "research" else None,"manifest_version": doc["version"], "runtime_target": rt["target"], "runtime_sha256": rt["sha256"],
             "runtime_bin": str(binary), "model_id": model["id"], "model_sha256": model["sha256"],
             "model_size": model["size"], "model_path": str(model_path), "ctx_size": model.get("context_default", 2048),
-            "chat_template": model.get("chat_template")}
+            "chat_template": model.get("chat_template"), "min_ram_mib": model["min_hardware"]["ram_mib"]}
     state = install.activate(layout, slot)
     result = {"installed": slot, "runtime_download": ev_rt, "model_download": ev_model,
-              "rollback_available": bool(state.get("previous"))}
+              "rollback_available": bool(state.get("previous")),
+              "launch_admission": manifest.launch_admission(slot, hardware.detect(layout.home))}
     if args.verify:
         # Update acceptance: load the new slot and run one real generation; roll back on failure.
         ready = _start_upstream(args, layout, slot)
@@ -155,12 +157,18 @@ def _start_upstream(args, layout, cur):
             download.sha256_file(model_path) != cur["model_sha256"]:
         return {"ready": False, "reason": "installed model bytes do not match the recorded SHA-256", "model_verified": False}
     hw = hardware.detect(layout.home)
+    admission = manifest.launch_admission(cur, hw)
+    if not admission["allowed"]:
+        return {"ready": False, "reason": admission["reason"], "model_verified": True,
+                "launch_admission": admission}
     timeout = args.timeout or service.readiness_timeout(cur["model_size"], hw["memory"].get("total_mib"),
                                                         hw.get("cpu_count"))
     return service.start(Path(cur["runtime_bin"]), Path(cur["model_path"]), args.upstream_port,
                          layout.upstream_key, layout.logs / "llama-server.log", layout.run / "llama-server.pid",
-                         timeout, ctx_size=cur.get("ctx_size", 2048), threads=args.threads,
-                         extra=["--chat-template", cur["chat_template"]] if cur.get("chat_template") else None) | {"model_verified": True}
+                         timeout, ctx_size=admission["context"],
+                         threads=(min(args.threads, 2) if hw.get("os") == "android" and args.threads else
+                                  args.threads or admission["default_threads"]),
+                         extra=["--chat-template", cur["chat_template"]] if cur.get("chat_template") else None) | {"model_verified": True, "launch_admission": admission}
 
 
 def cmd_start(args) -> int:

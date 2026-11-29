@@ -42,3 +42,7 @@ Install root: `$AETHERION_HOME`, else `~/.aetherion` (Termux), `~/.local/share/a
 No model weights are published or uploaded. `aetherion.gguf` (byte-identical to
 Qwen2.5-3B-Instruct Q4_K_M, Qwen Research License) is not in any manifest until the owner
 decides on license and redistribution. Release publishing is manual and draft-only.
+
+## Resource admission (initial policy)
+
+Disk provisioning and inference admission are separate. Named selections must satisfy static hardware requirements. Android defaults prefer a launch-admissible smaller model when memory is constrained; if none can launch, the smallest compatible default may be staged without starting it. Plan and install report a separate launch admission result. Before managed launch the engine rechecks actual available physical RAM, fails closed on unknown or insufficient RAM, and never includes swap. Initial Android floor is 2048 MiB; model bytes plus 1024 MiB provisional overhead and declared minimum RAM may raise it. Android context is capped at 512 and CPU threads at 2 for initial acceptance. These are conservative engineering policies, not measured peak-memory requirements. No automatic termination of existing services or production switching is authorized. macOS available RAM detection remains incomplete, so launch is deferred until evidence is available.
