@@ -11,6 +11,7 @@ on:
     paths:
       - "runtime/bootstrap/**"
       - "tests/test_aetherion_bootstrap.py"
+      - "tests/test_aetherion_editions.py"
       - ".github/workflows/aetherion-runtime-build.yml"
   push:
     branches: [main]
@@ -85,12 +86,12 @@ jobs:
         if: matrix.target == 'android-arm64'
         run: file "$RUNNER_TEMP/out/aetherion-runtime-android-arm64/bin/llama-server" | tee /dev/stderr | grep -q "ARM aarch64"
 
-      - name: Bootstrap end to end with a tiny Apache-2.0 model (linux-x64)
+      - name: Bootstrap end to end with the Community Edition catalog (linux-x64)
         if: matrix.target == 'linux-x64'
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/out"; e2e="$RUNNER_TEMP/e2e"; mkdir -p "$e2e"
-          python3 - "$out" "$e2e/manifest.json" <<'PY'
+          python3 - "$out" "$e2e/runtime.json" <<'PY'
           import json, os, sys
           out, dest = sys.argv[1], sys.argv[2]
           rt = os.path.join(out, "aetherion-runtime-linux-x64.tar.gz")
@@ -99,18 +100,20 @@ jobs:
             "runtimes": [{"target": "linux-x64", "format": "tar.gz",
               "entrypoint": "aetherion-runtime-linux-x64/bin/llama-server", "urls": ["file://" + rt],
               "sha256": sha, "size": os.path.getsize(rt), "license": {"id": "MIT", "redistribution": "allowed"}}],
-            "models": [{"id": "qwen2.5-0.5b-instruct-q4km", "name": "Qwen2.5 0.5B Instruct (CI fixture)",
-              "base_model": "Qwen/Qwen2.5-0.5B-Instruct", "format": "gguf", "quantization": "Q4_K_M",
-              "profile": "lightweight", "min_hardware": {"ram_mib": 1024, "disk_mib": 600},
-              "urls": ["https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf"],
-              "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db", "size": 491400032,
-              "license": {"id": "Apache-2.0", "redistribution": "allowed"}}]}, open(dest, "w"))
+            "models": []}, open(dest, "w"))
           PY
           export AETHERION_HOME="$e2e/home"
           B=runtime/bootstrap/aetherion-bootstrap
+          C=runtime/bootstrap/manifests/aetherion-models.v1.json
           $B detect
-          $B install --manifest "$e2e/manifest.json" --allow-file-urls --verify | tee "$e2e/install.json"
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d["verify"]["self_test"]; assert d["verify"]["ready"] and t["passed"], d; print("real inference:", t)' "$e2e/install.json"
+          # Policy: the research model must be refused without the explicit opt-in + acknowledgement.
+          rc=0; $B install --manifest "$e2e/runtime.json" --manifest "$C" --allow-file-urls \
+            --edition research --model qwen2.5-3b-instruct-q4km-research >/dev/null 2>&1 || rc=$?
+          test "$rc" = 4
+          # Community install of the smallest catalog model (pinned upstream URL + SHA-256), real inference.
+          $B install --manifest "$e2e/runtime.json" --manifest "$C" --allow-file-urls \
+            --model qwen2.5-0.5b-instruct-q4km --verify | tee "$e2e/install.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d["verify"]["self_test"]; c=d["installed"]; assert d["verify"]["ready"] and t["passed"], d; assert c["edition"]=="community" and c["license_id"]=="Apache-2.0", c; open(c["license_file"]).read(); open(c["notice_file"]).read(); print("real inference:", t)' "$e2e/install.json"
           if ss -ltn | grep -qE ':18080\b'; then echo "llama-server still listening after verify" >&2; exit 1; fi
 
       - name: Upload runtime archive

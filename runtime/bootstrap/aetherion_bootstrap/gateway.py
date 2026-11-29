@@ -45,7 +45,7 @@ def _h(token: str) -> str:
 class GatewayState:
     def __init__(self, *, port: int, upstream_port: int | None, upstream_key: str | None, owner_token: str,
                  allowed_origins: list[str], max_tokens_cap: int = 1024, tokens_per_second: float | None = None,
-                 announce=None):
+                 announce=None, acceptance: dict | None = None):
         for origin in allowed_origins:
             if origin == "*" or not origin.startswith(("https://", "http://127.0.0.1", "http://localhost")):
                 raise ValueError(f"origin not allowed in allowlist: {origin!r}")
@@ -54,6 +54,10 @@ class GatewayState:
         self.upstream_key = upstream_key
         self.owner_hash = _h(owner_token)
         self.allowed = set(allowed_origins)
+        # Canonical header values come from this map, never from the request (no header injection).
+        self.allowed_map = {o: o for o in allowed_origins}
+        # Acceptance evidence recorded at startup: verified model digest + real generation.
+        self.acceptance = acceptance or {}
         self.max_tokens_cap = max_tokens_cap
         self.tps = tokens_per_second
         self.sessions: dict[str, dict] = {}
@@ -139,8 +143,9 @@ def make_handler(state: GatewayState):
             return self.headers.get("Origin")
 
         def _cors(self, origin):
-            if origin and origin in state.allowed:
-                self.send_header("Access-Control-Allow-Origin", origin)
+            canonical = state.allowed_map.get(origin) if origin else None
+            if canonical:
+                self.send_header("Access-Control-Allow-Origin", canonical)
                 self.send_header("Vary", "Origin")
 
         def _send(self, status, payload, origin=None, extra=None):
@@ -212,9 +217,15 @@ def make_handler(state: GatewayState):
             if not ok:
                 return
             if self.path == "/aetherion/v1/status":
-                ready = self._upstream_ready()
-                return self._send(200, {"service": "aetherion-gateway", "version": __version__,
-                                        "state": "ready" if ready else "offline",
+                live = self._upstream_ready()
+                acc = state.acceptance
+                accepted = bool(acc.get("model_verified") and acc.get("self_test_passed"))
+                # "ready" requires live health AND startup acceptance (verified model bytes,
+                # authenticated model listing, one real generation); health alone is only "live".
+                st = "ready" if (live and accepted) else ("live" if live else "offline")
+                return self._send(200, {"service": "aetherion-gateway", "protocol": "aetherion-gateway/1",
+                                        "version": __version__, "state": st, "health": live,
+                                        "accepted": accepted, "edition": acc.get("edition"),
                                         "authorized": state.authorized(self._token(), origin),
                                         "pairing": "code-confirmation"}, origin)
             return self._authed_proxy("GET", origin)
@@ -300,7 +311,7 @@ def make_handler(state: GatewayState):
                 data = resp.read(16 * 1024 * 1024)
                 self.send_response(resp.status)
                 self._cors(origin)
-                self.send_header("Content-Type", resp.getheader("Content-Type", "application/json"))
+                self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -308,7 +319,7 @@ def make_handler(state: GatewayState):
                 return
             self.send_response(resp.status)
             self._cors(origin)
-            self.send_header("Content-Type", resp.getheader("Content-Type", "text/event-stream"))
+            self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()

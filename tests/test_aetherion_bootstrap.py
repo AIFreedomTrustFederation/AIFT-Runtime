@@ -540,18 +540,16 @@ class UnitAndCliTests(unittest.TestCase):
         self.assertIn("aetherion_bootstrap serve", text)
         self.assertIn("org.aift.aetherion", units.render("launchd", Path("/h")))
 
-    def test_install_requires_license_acceptance(self):
+    def test_install_refuses_model_without_record(self):
         tmp = Path(tempfile.mkdtemp())
         target = hardware.detect()["target"]
-        d = doc(runtimes=[runtime_entry(target=target if manifest.TARGET_RE.match(target) else "linux-x64")],
-                models=[model_entry(license={"id": "qwen-research", "redistribution": "conditional",
-                                             "requires_acceptance": True})])
-        path = tmp / "m.json"
-        path.write_text(json.dumps(d))
         if not manifest.TARGET_RE.match(target):
             self.skipTest(f"unsupported host target {target}")
+        d = doc(runtimes=[runtime_entry(target=target)], models=[model_entry()])
+        path = tmp / "m.json"
+        path.write_text(json.dumps(d))
         code = cli.main(["--home", str(tmp / "h"), "install", "--manifest", str(path)])
-        self.assertEqual(code, 4)
+        self.assertEqual(code, 3)
         self.assertFalse((tmp / "h" / "state.json").exists())
 
 
