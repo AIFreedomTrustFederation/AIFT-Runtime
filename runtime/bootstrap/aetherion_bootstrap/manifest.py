@@ -104,6 +104,14 @@ def validate(doc: dict, allow_file_urls: bool = False) -> dict:
         ct = model.get("chat_template")
         if ct is not None and (not isinstance(ct, str) or not re.match(r"^[a-z0-9][a-z0-9_.-]{0,31}$", ct)):
             raise ManifestError(f"{where}.chat_template: name of a llama.cpp built-in template, e.g. chatml")
+        res = model.get("resources")
+        if res is not None:
+            if not isinstance(res, dict):
+                raise ManifestError(f"{where}.resources: object")
+            for key in ("kv_bytes_per_token", "context_max", "overhead_mib"):
+                val = res.get(key)
+                if val is not None and (type(val) is not int or val < 0 or val > 2**40):
+                    raise ManifestError(f"{where}.resources.{key}: non-negative integer")
         if not isinstance(model.get("base_model"), str) or not model["base_model"]:
             raise ManifestError(f"{where}.base_model: upstream model identity required")
     _validate_defaults(doc)

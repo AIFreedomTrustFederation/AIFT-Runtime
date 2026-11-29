@@ -594,5 +594,30 @@ class UnitAndCliTests(unittest.TestCase):
         self.assertFalse((tmp / "h" / "state.json").exists())
 
 
+    def test_install_requires_license_acceptance(self):
+        """Regression preserved from the first slice: requires_acceptance still gates installs."""
+        tmp = Path(tempfile.mkdtemp())
+        target = hardware.detect()["target"]
+        if not manifest.TARGET_RE.match(target):
+            self.skipTest(f"unsupported host target {target}")
+        from aetherion_bootstrap import records
+        m = model_entry(license={"id": "Apache-2.0", "redistribution": "allowed", "requires_acceptance": True})
+        m["record"] = {
+            "schema": records.SCHEMA_MODEL_RECORD, "edition": "community",
+            "origin": {"repo": "Org/M-GGUF", "revision": "c" * 40, "file": "m.gguf"},
+            "sha256": m["sha256"], "size": m["size"],
+            "license": {"id": "Apache-2.0", "url": "https://example.org/L", "text_url": "https://example.org/L",
+                        "text_sha256": "d" * 64, "text_size": 10},
+            "permitted_purposes": ["commercial", "research", "evaluation", "education", "personal"],
+            "redistribution_allowed": True, "attribution": {"notice_required": False},
+            "training_provenance": {"base_model": "Org/M", "developer": "Org"}, "modifications": [],
+            "release_eligible": True}
+        d = doc(runtimes=[runtime_entry(target=target)], models=[m])
+        path = tmp / "m.json"
+        path.write_text(json.dumps(d))
+        code = cli.main(["--home", str(tmp / "h"), "install", "--manifest", str(path)])
+        self.assertEqual(code, 4)
+        self.assertFalse((tmp / "h" / "state.json").exists())
+
 if __name__ == "__main__":
     unittest.main()

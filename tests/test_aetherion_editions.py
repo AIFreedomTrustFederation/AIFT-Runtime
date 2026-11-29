@@ -363,57 +363,54 @@ class OriginPolicyTests(unittest.TestCase):
         raw = resp.read()
         return resp, (json.loads(raw) if raw else None)
 
-    def test_production_origins_always_present(self):
-        class A:
-            allow_origin = ["https://preview.example.org"]
-            allow_origin_pattern = None
-            no_default_origins = False
-        home = Path(tempfile.mkdtemp())
-        layout = cli.install.Layout(home) if hasattr(cli.install, "Layout") else None
-        if layout is None:
-            self.skipTest("layout helper unavailable")
-        got = cli._origins(A, layout)
-        self.assertIn("https://aifreedomtrust.com", got)
-        self.assertIn("https://www.aifreedomtrust.com", got)
-        self.assertIn("https://preview.example.org", got)
-        self.assertEqual(cli._origin_patterns(A, layout), [])
+    class _Args:
+        allow_origin = ["https://feat-desktop.aifreedomtrust.pages.dev"]
+        no_default_origins = False
 
-    def test_wildcards_rejected_in_exact_allowlist_and_broad_patterns(self):
-        for bad in ("*", "https://*.aifreedomtrust.pages.dev", "https://aifreedomtrust.com/", "http://evil.example"):
+    def test_production_origins_always_present_and_previews_are_exact(self):
+        layout = cli.install.Layout(Path(tempfile.mkdtemp()))
+        got = cli._origins(self._Args, layout)
+        self.assertEqual(got, ["https://aifreedomtrust.com", "https://feat-desktop.aifreedomtrust.pages.dev",
+                               "https://www.aifreedomtrust.com"])
+        self.assertFalse(hasattr(gateway, "OriginPattern"))  # owner decision: no wildcard support at all
+
+    def test_pattern_config_is_refused_not_ignored(self):
+        layout = cli.install.Layout(Path(tempfile.mkdtemp()))
+        layout.home.mkdir(parents=True, exist_ok=True)
+        layout.gateway_config.write_text(json.dumps({"allowed_origin_patterns": ["https://*.aifreedomtrust.pages.dev"]}))
+        with self.assertRaises(ValueError):
+            cli._origins(self._Args, layout)
+        with self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["serve", "--allow-origin-pattern", "https://*.aifreedomtrust.pages.dev"])
+
+    def test_wildcards_rejected_in_allowlist(self):
+        for bad in ("*", "https://*.aifreedomtrust.pages.dev", "https://*.pages.dev", "https://aifreedomtrust.com/",
+                    "http://evil.example", "null"):
             with self.assertRaises(ValueError):
                 gateway.GatewayState(port=0, upstream_port=None, upstream_key="k", owner_token="o", allowed_origins=[bad])
-        for bad in ("https://*.pages.dev", "https://*.github.io", "https://*.*.aifreedomtrust.pages.dev",
-                    "http://*.aifreedomtrust.pages.dev", "https://*.aifreedomtrust.pages.dev:443", "*"):
-            with self.assertRaises(ValueError):
-                gateway.OriginPattern(bad)
 
-    def test_preview_pattern_is_off_by_default(self):
-        st = self._gw(allowed_origins=["https://aifreedomtrust.com"])
-        resp, body = self._req(st, "GET", "/aetherion/v1/status", origin="https://abc123.aifreedomtrust.pages.dev")
-        self.assertEqual((resp.status, body["code"]), (403, "origin_not_allowed"))
+    def test_exact_preview_origin_pairs_device_confirmed_bound_and_revocable(self):
+        preview = "https://feat-desktop.aifreedomtrust.pages.dev"
+        st = self._gw(allowed_origins=["https://aifreedomtrust.com", preview])
+        resp, _ = self._req(st, "GET", "/aetherion/v1/status", origin="https://other.aifreedomtrust.pages.dev")
+        self.assertEqual(resp.status, 403)  # sibling preview not listed -> refused
         self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
-
-    def test_explicit_preview_pattern(self):
-        st = self._gw(allowed_origins=["https://aifreedomtrust.com"],
-                      allowed_origin_patterns=["https://*.aifreedomtrust.pages.dev"])
-        good = "https://feat-desktop.aifreedomtrust.pages.dev"
-        resp, body = self._req(st, "GET", "/aetherion/v1/status", origin=good)
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), good)
-        self.assertEqual(resp.getheader("Vary"), "Origin")
-        for bad in ("https://a.b.aifreedomtrust.pages.dev", "https://x.aifreedomtrust.pages.dev.evil.example",
-                    "http://x.aifreedomtrust.pages.dev", "https://other.pages.dev"):
-            with self.subTest(bad):
-                resp, body = self._req(st, "GET", "/aetherion/v1/status", origin=bad)
-                self.assertEqual(resp.status, 403)
-        # pairing from a preview origin yields a session bound to exactly that origin
-        resp, start = self._req(st, "POST", "/aetherion/v1/pair/start", origin=good, body={})
+        resp, body = self._req(st, "GET", "/aetherion/v1/status", origin=preview)
+        self.assertEqual((resp.status, resp.getheader("Access-Control-Allow-Origin")), (200, preview))
+        resp, start = self._req(st, "POST", "/aetherion/v1/pair/start", origin=preview, body={})
+        self.assertNotIn("code", start)  # the code is only shown on the device
         code = self.announced.split("Code: ")[1].split()[0]
-        resp, done = self._req(st, "POST", "/aetherion/v1/pair/complete", origin=good,
+        resp, done = self._req(st, "POST", "/aetherion/v1/pair/complete", origin=preview,
                                body={"pairing_id": start["pairing_id"], "code": code})
-        self.assertEqual(resp.status, 200)
-        self.assertTrue(st.authorized(done["token"], good))
-        self.assertFalse(st.authorized(done["token"], "https://other.aifreedomtrust.pages.dev"))
+        token = done["token"]
+        self.assertTrue(st.authorized(token, preview))
+        self.assertFalse(st.authorized(token, "https://aifreedomtrust.com"))
+        self.assertFalse(st.authorized(token, None))
+        resp, _ = self._req(st, "DELETE", "/aetherion/v1/pair", origin="https://aifreedomtrust.com", token=token)
+        self.assertEqual(resp.status, 401)  # cannot be revoked from another origin
+        resp, _ = self._req(st, "DELETE", "/aetherion/v1/pair", origin=preview, token=token)
+        self.assertEqual(resp.status, 204)
+        self.assertFalse(st.authorized(token, preview))
 
     def test_error_codes_are_stable(self):
         st = self._gw(allowed_origins=["https://aifreedomtrust.com"])

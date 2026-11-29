@@ -1,6 +1,6 @@
 {
   "schema": "aift.aetherion.release-manifest.v1",
-  "version": "aetherion-models-2026.11.29.2",
+  "version": "aetherion-models-2026.11.29.3",
   "channel": "preview",
   "defaults": {
     "community": {
@@ -97,6 +97,13 @@
         ],
         "release_eligible": true,
         "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
+      },
+      "resources": {
+        "kv_bytes_per_token": 12288,
+        "context_max": 32768,
+        "overhead_mib": 104,
+        "overhead_evidence": "docs/aetherion-bootstrap/MODEL-EVALUATION.md#runtime-overhead: peak RSS - weights - KV(ctx 2048), linux-x64, llama.cpp b12843, 4 threads",
+        "kv_basis": "GGUF header: 2 x block_count x head_count_kv x (embedding_length/head_count) x 2 bytes (f16)"
       }
     },
     {
@@ -175,6 +182,13 @@
         ],
         "release_eligible": true,
         "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
+      },
+      "resources": {
+        "kv_bytes_per_token": 131072,
+        "context_max": 4096,
+        "overhead_mib": 610,
+        "overhead_evidence": "docs/aetherion-bootstrap/MODEL-EVALUATION.md#runtime-overhead: peak RSS - weights - KV(ctx 2048), linux-x64, llama.cpp b12843, 4 threads",
+        "kv_basis": "GGUF header: 2 x block_count x head_count_kv x (embedding_length/head_count) x 2 bytes (f16)"
       }
     },
     {
@@ -253,6 +267,13 @@
         ],
         "release_eligible": true,
         "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
+      },
+      "resources": {
+        "kv_bytes_per_token": 28672,
+        "context_max": 32768,
+        "overhead_mib": 684,
+        "overhead_evidence": "docs/aetherion-bootstrap/MODEL-EVALUATION.md#runtime-overhead: peak RSS - weights - KV(ctx 2048), linux-x64, llama.cpp b12843, 4 threads",
+        "kv_basis": "GGUF header: 2 x block_count x head_count_kv x (embedding_length/head_count) x 2 bytes (f16)"
       }
     },
     {
@@ -332,7 +353,14 @@
         "release_eligible": false,
         "evaluation": "docs/aetherion-bootstrap/MODEL-EVALUATION.md"
       },
-      "chat_template": "chatml"
+      "chat_template": "chatml",
+      "resources": {
+        "kv_bytes_per_token": 524288,
+        "context_max": 65536,
+        "overhead_mib": 3281,
+        "overhead_evidence": "docs/aetherion-bootstrap/MODEL-EVALUATION.md#runtime-overhead: peak RSS - weights - KV(ctx 2048), linux-x64, llama.cpp b12843, 4 threads",
+        "kv_basis": "GGUF header: 2 x block_count x head_count_kv x (embedding_length/head_count) x 2 bytes (f16)"
+      }
     },
     {
       "id": "qwen2.5-3b-instruct-q4km-research",
@@ -406,6 +434,13 @@
           }
         ],
         "release_eligible": true
+      },
+      "resources": {
+        "kv_bytes_per_token": 36864,
+        "context_max": 32768,
+        "overhead_mib": 1358,
+        "overhead_evidence": "docs/aetherion-bootstrap/MODEL-EVALUATION.md#runtime-overhead: peak RSS - weights - KV(ctx 2048), linux-x64, llama.cpp b12843, 4 threads",
+        "kv_basis": "GGUF header: 2 x block_count x head_count_kv x (embedding_length/head_count) x 2 bytes (f16)"
       }
     }
   ]

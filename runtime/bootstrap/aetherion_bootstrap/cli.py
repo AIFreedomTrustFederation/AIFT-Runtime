@@ -19,11 +19,14 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, download, hardware, install, manifest, records, service, units
+from . import __version__, download, hardware, install, manifest, records, resources, service, units
 
 DEFAULT_UPSTREAM_PORT = 18080   # llama-server, loopback, API-key protected, no browser CORS
 DEFAULT_GATEWAY_PORT = 8796     # browser-facing gateway, loopback, origin allowlist + token
 DEFAULT_ORIGINS = ["https://aifreedomtrust.com", "https://www.aifreedomtrust.com"]
+# Existing local services that must keep running until their replacements pass physical acceptance.
+RESERVED_PORTS = {8080: "existing Aetherion llama.cpp service", 8794: "existing MoBox/aiftd companion",
+                  8787: "Federation Console (aiftd)", 8788: "AIFT-OS Console observation"}
 
 
 def _print(obj) -> None:
@@ -50,8 +53,17 @@ def _plan(args, layout):
     doc = manifest.merge([manifest.load(m, allow_file_urls=args.allow_file_urls) for m in args.manifest])
     hw = hardware.detect(layout.home)
     rt = manifest.pick_runtime(doc, hw["target"])
-    model = manifest.pick_model(doc, hw, args.model, edition=args.edition, allow_file_urls=args.allow_file_urls)
-    return doc, hw, rt, model
+    measured = install.read_state(layout).get("measured_overhead_mib") or {}
+    decision = resources.choose(doc, hw, args.edition, model_id=args.model, requested_ctx=args.ctx,
+                                sensors=resources.sense(), measured=measured, allow_file_urls=args.allow_file_urls)
+    args._decision = decision
+    return doc, hw, rt, decision["model"]
+
+
+def _decision_summary(decision: dict) -> dict:
+    return {k: decision.get(k) for k in ("selection", "device_profile", "effective_profile", "notes", "sensors",
+                                         "memory", "reserve_mib", "estimate", "threads", "rejected")} | {
+        "model_id": decision["model"]["id"] if decision.get("model") else None}
 
 
 def cmd_plan(args) -> int:
@@ -60,8 +72,8 @@ def cmd_plan(args) -> int:
     eligible, excluded = manifest.edition_models(doc, args.edition, args.allow_file_urls)
     _print({
         "edition": args.edition,
-        "selection": "named" if args.model else (
-            "catalog-default" if (doc.get("defaults") or {}).get(args.edition) is not None else "largest-fit"),
+        "selection": args._decision.get("selection"),
+        "resources": _decision_summary(args._decision),
         "eligible_models": [m["id"] for m in eligible], "excluded_models": excluded,
         "manifest_version": doc["version"], "channel": doc["channel"], "target": hw["target"],
         "profile": hw["profile"], "runtime": rt and {k: rt[k] for k in ("target", "size", "sha256")},
@@ -84,7 +96,11 @@ def cmd_install(args) -> int:
         return 4
     if not model:
         _, excluded = manifest.edition_models(doc, args.edition, args.allow_file_urls)
-        print(f"No release-eligible {args.edition} model in the manifest fits this device (see `plan`).", file=sys.stderr)
+        what = f"Model {args.model!r}" if args.model else f"No release-eligible {args.edition} model"
+        print(f"{what}: not installable on this device now (edition/license/resource checks; see `plan`).",
+              file=sys.stderr)
+        for item in args._decision.get("rejected", []):
+            print(f"  rejected {item['id']}: {item['reason']}", file=sys.stderr)
         for item in excluded:
             print(f"  excluded {item['id']}: {item['reason']}", file=sys.stderr)
         return 3
@@ -113,26 +129,46 @@ def cmd_install(args) -> int:
             "license_file": legal["license"], "notice_file": legal["notice"],
             "research_acknowledged_at": int(__import__("time").time()) if args.edition == "research" else None,"manifest_version": doc["version"], "runtime_target": rt["target"], "runtime_sha256": rt["sha256"],
             "runtime_bin": str(binary), "model_id": model["id"], "model_sha256": model["sha256"],
-            "model_size": model["size"], "model_path": str(model_path), "ctx_size": model.get("context_default", 2048),
-            "chat_template": model.get("chat_template")}
-    state = install.activate(layout, slot)
-    result = {"installed": slot, "runtime_download": ev_rt, "model_download": ev_model,
-              "rollback_available": bool(state.get("previous"))}
+            "model_size": model["size"], "model_path": str(model_path),
+            "ctx_size": args._decision["estimate"]["ctx_size"], "resources": model.get("resources"),
+            "resource_decision": _decision_summary(args._decision), "chat_template": model.get("chat_template")}
+    result = {"installed": slot, "runtime_download": ev_rt, "model_download": ev_model}
     if args.verify:
-        # Update acceptance: load the new slot and run one real generation; roll back on failure.
-        ready = _start_upstream(args, layout, slot)
-        test = service.self_test(args.upstream_port, layout.upstream_key.read_text().strip()) if ready.get("ready") else {}
-        service.stop(layout.run / "llama-server.pid")
-        result["verify"] = {"ready": ready.get("ready"), "self_test": test}
+        # Transactional switch: verify the candidate on a separate free loopback port and pid file,
+        # without touching a running service; activate ONLY after a real generation passes.
+        port = _free_port()
+        ready = _start_upstream(args, layout, slot, port=port, pid_name="llama-server-verify.pid")
+        key = layout.upstream_key.read_text().strip()
+        test = service.self_test(port, key) if ready.get("ready") else {}
+        if ready.get("pid"):
+            ready["peak_rss_mib"] = resources.peak_rss_mib(ready["pid"])
+        service.stop(layout.run / "llama-server-verify.pid")
+        result["verify"] = {"ready": ready.get("ready"), "reason": ready.get("reason"), "self_test": test,
+                            "port": port}
         if not (ready.get("ready") and test.get("passed")):
-            if state.get("previous"):
-                install.rollback(layout)
-                result["rolled_back_to"] = state["previous"].get("manifest_version")
+            result["activated"] = False
+            result["note"] = "verification failed; the current installation was left unchanged"
             _print(result)
             return 7
-        _record_tps(layout, test)
+        slot["verified"] = {"at": int(__import__("time").time()), "predicted_per_second": test.get("predicted_per_second"),
+                            "peak_rss_mib": ready.get("peak_rss_mib")}
+    state = install.activate(layout, slot)
+    result["activated"] = True
+    result["rollback_available"] = bool(state.get("previous"))
+    if args.verify:
+        _record_tps(layout, test, slot, ready.get("peak_rss_mib"))
     _print(result)
     return 0
+
+
+def _free_port() -> int:
+    import socket
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((service.LOOPBACK, 0))
+            port = sock.getsockname()[1]
+        if port not in RESERVED_PORTS and port not in (DEFAULT_UPSTREAM_PORT, DEFAULT_GATEWAY_PORT):
+            return port
 
 
 def _progress(done, total):
@@ -149,17 +185,24 @@ def _current(layout):
     return cur
 
 
-def _start_upstream(args, layout, cur):
+def _start_upstream(args, layout, cur, port=None, pid_name="llama-server.pid"):
+    port = port or args.upstream_port
     model_path = Path(cur["model_path"])
     if not model_path.is_file() or model_path.stat().st_size != cur["model_size"] or \
             download.sha256_file(model_path) != cur["model_sha256"]:
         return {"ready": False, "reason": "installed model bytes do not match the recorded SHA-256", "model_verified": False}
     hw = hardware.detect(layout.home)
+    measured = install.read_state(layout).get("measured_overhead_mib") or {}
+    ok, reason, est = resources.admit(cur, hw, measured)
+    if not ok:  # never start a model the device cannot hold next to the existing services
+        return {"ready": False, "reason": reason, "estimate": est, "model_verified": True}
+    sensors = resources.sense()
+    threads = args.threads or resources.threads_for(hw.get("cpu_count"), sensors)
     timeout = args.timeout or service.readiness_timeout(cur["model_size"], hw["memory"].get("total_mib"),
                                                         hw.get("cpu_count"))
-    return service.start(Path(cur["runtime_bin"]), Path(cur["model_path"]), args.upstream_port,
-                         layout.upstream_key, layout.logs / "llama-server.log", layout.run / "llama-server.pid",
-                         timeout, ctx_size=cur.get("ctx_size", 2048), threads=args.threads,
+    return service.start(Path(cur["runtime_bin"]), Path(cur["model_path"]), port,
+                         layout.upstream_key, layout.logs / pid_name.replace(".pid", ".log"), layout.run / pid_name,
+                         timeout, ctx_size=cur.get("ctx_size", 2048), threads=threads,
                          extra=["--chat-template", cur["chat_template"]] if cur.get("chat_template") else None) | {"model_verified": True}
 
 
@@ -169,15 +212,19 @@ def cmd_start(args) -> int:
     res = _start_upstream(args, layout, cur)
     if res.get("ready") and not args.skip_selftest:
         res["self_test"] = service.self_test(args.upstream_port, layout.upstream_key.read_text().strip())
-        _record_tps(layout, res["self_test"])
+        _record_tps(layout, res["self_test"], cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None)
     _print(res)
     return 0 if res.get("ready") else 5
 
 
-def _record_tps(layout, test):
+def _record_tps(layout, test, slot=None, peak_rss=None):
     if test.get("passed") and test.get("predicted_per_second"):
         state = install.read_state(layout)
         state["measured"] = {"predicted_per_second": test["predicted_per_second"]}
+        if slot and peak_rss:
+            model = {"size": slot["model_size"], "resources": slot.get("resources") or {}}
+            over = state.setdefault("measured_overhead_mib", {})
+            over[slot["model_sha256"]] = resources.measured_overhead(peak_rss, model, slot.get("ctx_size", 2048))
         install.write_state(layout, state)
 
 
@@ -220,17 +267,52 @@ def _gateway_config(layout) -> dict:
 
 
 def _origins(args, layout):
-    """Production origins are always allowed; extra exact origins come from flags or gateway.json."""
+    """Production origins are always allowed; extra EXACT origins come from flags or gateway.json.
+
+    There is deliberately no wildcard/pattern support. A gateway.json "allowed_origin_patterns" key is
+    refused rather than ignored, so a stale config cannot silently widen or narrow access.
+    """
     cfg = _gateway_config(layout)
+    if "allowed_origin_patterns" in cfg:
+        raise ValueError("gateway.json: allowed_origin_patterns is not supported; list exact https origins")
     origins = [] if args.no_default_origins else list(DEFAULT_ORIGINS)
     origins += list(args.allow_origin or []) + list(cfg.get("allowed_origins", []))
     return sorted(set(origins))
 
 
-def _origin_patterns(args, layout):
-    """Wildcard preview patterns are OFF unless explicitly configured (flag or gateway.json)."""
-    cfg = _gateway_config(layout)
-    return sorted(set(list(args.allow_origin_pattern or []) + list(cfg.get("allowed_origin_patterns", []))))
+class _ManagedRuntime:
+    """The llama-server owned by `serve`. load() re-reads state.json, so a slot activated by a
+    transactional `install --verify` takes effect at the next (re)load."""
+
+    def __init__(self, args, layout):
+        self.args, self.layout, self.loaded = args, layout, True
+
+    def load(self) -> dict:
+        cur = _current(self.layout)
+        res = _start_upstream(self.args, self.layout, cur)
+        if not res.get("ready"):
+            return res
+        test = service.self_test(self.args.upstream_port, self.layout.upstream_key.read_text().strip())
+        _record_tps(self.layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None)
+        if not test.get("passed"):
+            service.stop(self.layout.run / "llama-server.pid")
+            return {"ready": False, "reason": "self-test failed after reload"}
+        self.loaded = True
+        return {"ready": True, "tps": test.get("predicted_per_second"),
+                "acceptance": {"model_verified": res.get("model_verified", False), "listed_models": res.get("model_ids"),
+                               "self_test_passed": True, "edition": cur.get("edition"),
+                               "model_sha256": cur.get("model_sha256")}}
+
+    def unload(self) -> None:
+        service.stop(self.layout.run / "llama-server.pid")
+        self.loaded = False
+
+
+def _idle_watch(gw) -> None:
+    import time as _time
+    while True:
+        _time.sleep(max(1.0, min(15.0, gw.idle_unload_seconds / 4)))
+        gw.maybe_unload()
 
 
 def cmd_serve(args) -> int:
@@ -243,20 +325,29 @@ def cmd_serve(args) -> int:
         return 5
     key = layout.upstream_key.read_text().strip()
     test = service.self_test(args.upstream_port, key) if not args.skip_selftest else {}
-    _record_tps(layout, test)
+    _record_tps(layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None)
     gw = GatewayState(port=args.gateway_port, upstream_port=args.upstream_port, upstream_key=key,
                       owner_token=install.write_secret(layout.gateway_token),
                       allowed_origins=_origins(args, layout),
-                      allowed_origin_patterns=_origin_patterns(args, layout),
                       tokens_per_second=test.get("predicted_per_second"),
                       acceptance={"model_verified": res.get("model_verified", False),
                                   "listed_models": res.get("model_ids"),
                                   "self_test_passed": bool(test.get("passed")),
                                   "edition": cur.get("edition"), "model_sha256": cur.get("model_sha256")})
+    from .identity import IdentityLayer
+    journal = bool(args.memory_journal or _gateway_config(layout).get("memory_journal") is True)
+    gw.identity = IdentityLayer(layout.home, journal=journal, inject=not args.no_identity,
+                                model_info=lambda: {**_current(layout), "edition": _current(layout).get("edition")})
+    idle_minutes = args.idle_unload_minutes
+    if idle_minutes is None:
+        idle_minutes = 10 if hardware.is_android() else 0
+    if idle_minutes > 0:
+        gw.runtime = _ManagedRuntime(args, layout)
+        gw.idle_unload_seconds = idle_minutes * 60
+        threading.Thread(target=_idle_watch, args=(gw,), daemon=True).start()
     server = serve(gw)
     print(json.dumps({"event": "serving", "gateway": f"http://127.0.0.1:{gw.port}", "upstream_port": args.upstream_port,
-                      "allowed_origins": sorted(gw.allowed),
-                      "allowed_origin_patterns": [p.pattern for p in gw.patterns], "self_test": test}), flush=True)
+                      "allowed_origins": sorted(gw.allowed), "self_test": test}), flush=True)
     stop_event = threading.Event()
 
     def _shutdown(*_):
@@ -270,6 +361,22 @@ def cmd_serve(args) -> int:
     finally:
         service.stop(layout.run / "llama-server.pid")
     return 0
+
+
+def cmd_memory(args) -> int:
+    from .identity import IdentityLayer
+    layout = _layout(args)
+    layer = IdentityLayer(layout.home, journal=False)
+    if args.action == "identity":
+        _print(layer.identity)
+        return 0
+    scopes = layer.scopes()
+    if args.action == "stats":
+        _print({"identity": layer.identity["name"], "journal_scopes": {sc: len(layer.scope_records(sc)) for sc in scopes}})
+        return 0
+    results = {sc: layer.verify_scope(sc) for sc in scopes}
+    _print(results)
+    return 0 if all(r["ok"] for r in results.values()) else 8
 
 
 def cmd_unit(args) -> int:
@@ -292,7 +399,8 @@ def build_parser() -> argparse.ArgumentParser:
         s = sub.add_parser(name)
         s.add_argument("--manifest", required=True, action="append",
                        help="release manifest (repeatable: runtime release + model catalog)")
-        s.add_argument("--model")
+        s.add_argument("--model", help="named model; still subject to edition, license and resource checks")
+        s.add_argument("--ctx", type=int, help="required context length (tokens); KV cache is budgeted for it")
         s.add_argument("--edition", choices=records.EDITIONS, default="community",
                        help="community (default, permissive licenses) | research (opt-in, non-commercial) | genesis (reserved)")
         s.add_argument("--allow-file-urls", action="store_true", help="tests only: accept file:// artifact URLs")
@@ -314,12 +422,19 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--threads", type=int)
         s.add_argument("--timeout", type=float, help="override adaptive readiness timeout (seconds)")
         s.add_argument("--skip-selftest", action="store_true")
+        s.add_argument("--memory-journal", action="store_true",
+                       help="consent: keep an append-only local memory journal of chats (off by default)")
+        s.add_argument("--no-identity", action="store_true",
+                       help="do not add the Aetherion identity system message to requests that have none")
+        s.add_argument("--idle-unload-minutes", type=float, default=None,
+                       help="unload the model after N idle minutes, reload on demand (default: 10 on Android, off elsewhere)")
         s.add_argument("--allow-origin", action="append", help="extra exact origin to allow (repeatable)")
-        s.add_argument("--allow-origin-pattern", action="append",
-                       help="explicit preview pattern of the form https://*.<project>.pages.dev (repeatable; off by default)")
         s.add_argument("--no-default-origins", action="store_true",
                        help="do not allow the production origins (development only)")
         s.set_defaults(func=func)
+    mm = sub.add_parser("memory", help="model-agnostic identity and memory journal")
+    mm.add_argument("action", choices=["identity", "stats", "verify"])
+    mm.set_defaults(func=cmd_memory)
     u = sub.add_parser("unit")
     u.add_argument("kind", choices=["systemd", "launchd", "windows"])
     u.set_defaults(func=cmd_unit)
@@ -328,6 +443,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.func in (cmd_start, cmd_serve, cmd_install):
+        for name in ("gateway_port", "upstream_port"):
+            port = getattr(args, name, None)
+            if port in RESERVED_PORTS:
+                print(f"error: port {port} is reserved for the {RESERVED_PORTS[port]}; it is preserved until its "
+                      "replacement passes physical acceptance. Choose another port.", file=sys.stderr)
+                return 2
     try:
         return args.func(args)
     except (manifest.ManifestError, records.RecordError, download.DownloadError, RuntimeError, ValueError) as exc:

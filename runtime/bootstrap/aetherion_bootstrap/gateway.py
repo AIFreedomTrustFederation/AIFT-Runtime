@@ -24,6 +24,7 @@ import secrets
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
@@ -38,34 +39,40 @@ MAX_ACTIVE_SESSIONS = 128
 PAIR_REQUEST_INTERVAL = 2
 PROXIED = {("GET", "/v1/models"), ("POST", "/v1/chat/completions")}
 PROTOCOL = "aetherion-gateway/1"
-# Suffixes shared by many unrelated owners: a pattern must name the project label in front of them.
-SHARED_SUFFIXES = ("pages.dev", "workers.dev", "github.io", "netlify.app", "vercel.app", "web.app", "firebaseapp.com")
-_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-_LABEL_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-"
-PATTERN_RE = re.compile(rf"^https://\*\.((?:{_LABEL}\.)+[a-z]{{2,63}})$")
 
 
-class OriginPattern:
-    """An explicitly configured preview pattern ``https://*.<suffix>``: exactly one DNS label, https, no port."""
+_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 
-    def __init__(self, pattern: str):
-        m = PATTERN_RE.fullmatch(pattern) if isinstance(pattern, str) else None
-        if not m:
-            raise ValueError(f"origin pattern must look like https://*.<project>.pages.dev: {pattern!r}")
-        suffix = m.group(1)
-        if suffix in SHARED_SUFFIXES or suffix.count(".") < 1:
-            raise ValueError(f"origin pattern too broad (shared suffix): {pattern!r}")
-        self.pattern = pattern
-        self.suffix = suffix
-        self._re = re.compile(rf"^https://({_LABEL})\.{re.escape(suffix)}$")
 
-    def match(self, origin: str) -> str | None:
-        """Return a canonical copy of ``origin`` if it matches, rebuilt from constant characters."""
-        m = self._re.fullmatch(origin)
-        if not m:
-            return None
-        label = "".join(_LABEL_CHARS[_LABEL_CHARS.index(c)] for c in m.group(1))
-        return f"https://{label}.{self.suffix}"
+def parse_origin(origin) -> str:
+    """Strictly parse an allowlist entry and return its canonical serialization (or raise ValueError).
+
+    Accepted: ``https://<ascii-lowercase-host>[:port]``, or ``http://127.0.0.1|localhost[:port]`` for local
+    development. Refused: wildcards, userinfo, paths (even "/"), queries, fragments, whitespace,
+    uppercase, IDN/non-ASCII, empty or out-of-range ports, and anything not equal to its canonical form.
+    """
+    if not isinstance(origin, str) or not origin.isascii() or origin != origin.strip() or "*" in origin:
+        raise ValueError(f"origin not allowed in allowlist: {origin!r}")
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"origin not allowed in allowlist: {origin!r}") from exc
+    host = parts.hostname or ""
+    if (parts.path or parts.query or parts.fragment or "@" in parts.netloc or not _HOST_RE.fullmatch(host)
+            or parts.netloc != (host if port is None else f"{host}:{port}") or port == 0):
+        raise ValueError(f"origin not allowed in allowlist: {origin!r}")
+    if parts.scheme == "https":
+        pass
+    elif parts.scheme == "http" and host in LOOPBACK_HOSTS:
+        pass
+    else:
+        raise ValueError(f"origin not allowed in allowlist (https only): {origin!r}")
+    canonical = f"{parts.scheme}://{host}" + ("" if port is None else f":{port}")
+    if canonical != origin:
+        raise ValueError(f"origin not in canonical form: {origin!r} (use {canonical!r})")
+    return canonical
 
 
 def _h(token: str) -> str:
@@ -75,13 +82,11 @@ def _h(token: str) -> str:
 class GatewayState:
     def __init__(self, *, port: int, upstream_port: int | None, upstream_key: str | None, owner_token: str,
                  allowed_origins: list[str], max_tokens_cap: int = 1024, tokens_per_second: float | None = None,
-                 announce=None, acceptance: dict | None = None, allowed_origin_patterns: list[str] | None = None):
-        for origin in allowed_origins:
-            if (not isinstance(origin, str) or "*" in origin or origin.endswith("/")
-                    or not origin.startswith(("https://", "http://127.0.0.1", "http://localhost"))):
-                raise ValueError(f"origin not allowed in allowlist: {origin!r}")
-        # Wildcards exist only as explicitly configured OriginPattern objects (none by default).
-        self.patterns = [OriginPattern(p) for p in (allowed_origin_patterns or [])]
+                 announce=None, acceptance: dict | None = None, runtime=None, idle_unload_seconds: float = 0,
+                 identity=None):
+        allowed_origins = [parse_origin(o) for o in allowed_origins]
+        # No wildcard or pattern matching exists: previews are allowed by exact HTTPS origin only
+        # (owner decision 2026-11-29).
         self.port = port
         self.upstream_port = upstream_port
         self.upstream_key = upstream_key
@@ -98,19 +103,51 @@ class GatewayState:
         self.last_pair_request: dict[str, float] = {}
         self.lock = threading.Lock()
         self.announce = announce or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        # Idle unload: ``runtime`` (optional) has .loaded, .load() -> dict, .unload(). When set, the model
+        # is unloaded after ``idle_unload_seconds`` without requests and reloaded (SHA re-verified,
+        # admission re-checked, self-test re-run) on the next authorized model request.
+        self.identity = identity
+        self.runtime = runtime
+        self.idle_unload_seconds = idle_unload_seconds
+        self.inflight = 0
+        self.last_activity = time.monotonic()
+        self.runtime_lock = threading.Lock()
+
+    def runtime_acquire(self) -> tuple[bool, str]:
+        with self.runtime_lock:
+            if self.runtime is not None and not self.runtime.loaded:
+                res = self.runtime.load()
+                if not res.get("ready"):
+                    return False, str(res.get("reason") or "reload failed")
+                self.acceptance = res.get("acceptance") or {}
+                self.tps = res.get("tps") or self.tps
+            self.inflight += 1
+            self.last_activity = time.monotonic()
+        return True, "ok"
+
+    def runtime_release(self) -> None:
+        with self.runtime_lock:
+            self.inflight = max(0, self.inflight - 1)
+            self.last_activity = time.monotonic()
+
+    def maybe_unload(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self.runtime_lock:
+            if (self.runtime is None or not self.runtime.loaded or self.inflight or not self.idle_unload_seconds
+                    or now - self.last_activity < self.idle_unload_seconds):
+                return False
+            self.runtime.unload()
+            return True
+
+    @property
+    def idle(self) -> bool:
+        return self.runtime is not None and not self.runtime.loaded
 
     def canonical_origin(self, origin: str | None) -> str | None:
-        """The allowlisted spelling of ``origin`` (exact entry or explicit pattern match), else None."""
+        """The allowlisted spelling of ``origin`` (exact entry only), else None."""
         if not origin:
             return None
-        exact = self.allowed_map.get(origin)
-        if exact:
-            return exact
-        for pattern in self.patterns:
-            canonical = pattern.match(origin)
-            if canonical:
-                return canonical
-        return None
+        return self.allowed_map.get(origin)
 
     # --- auth -------------------------------------------------------------
     def authorized(self, token: str | None, origin: str | None) -> bool:
@@ -268,7 +305,10 @@ def make_handler(state: GatewayState):
                 accepted = bool(acc.get("model_verified") and acc.get("self_test_passed"))
                 # "ready" requires live health AND startup acceptance (verified model bytes,
                 # authenticated model listing, one real generation); health alone is only "live".
-                st = "ready" if (live and accepted) else ("live" if live else "offline")
+                if state.idle:
+                    st = "idle"  # unloaded to free memory; reloads (re-verified) on the next model request
+                else:
+                    st = "ready" if (live and accepted) else ("live" if live else "offline")
                 return self._send(200, {"service": "aetherion-gateway", "protocol": PROTOCOL,
                                         "version": __version__, "state": st, "health": live,
                                         "accepted": accepted, "edition": acc.get("edition"),
@@ -333,6 +373,16 @@ def make_handler(state: GatewayState):
                 return self._send(401, {"error": "unauthorized", "code": "unauthorized"}, origin, {"WWW-Authenticate": "Bearer"})
             if not state.upstream_port:
                 return self._send(503, {"error": "aetherion runtime offline", "code": "runtime_offline"}, origin)
+            ok, reason = state.runtime_acquire()
+            if not ok:
+                code = "insufficient_resources" if "headroom" in reason or "RAM" in reason else "runtime_offline"
+                return self._send(503, {"error": f"aetherion runtime could not be loaded: {reason}", "code": code}, origin)
+            try:
+                return self._proxy(method, origin, body)
+            finally:
+                state.runtime_release()
+
+        def _proxy(self, method, origin, body):
             payload = None
             max_tokens = state.max_tokens_cap
             stream = False
@@ -344,6 +394,9 @@ def make_handler(state: GatewayState):
                 body["max_tokens"] = max_tokens
                 body.pop("max_completion_tokens", None)
                 stream = bool(body.get("stream"))
+                is_chat = self.path == "/v1/chat/completions"
+                if is_chat and state.identity is not None:
+                    body = state.identity.prepare(body)  # model-agnostic identity; never overrides a caller's system message
                 payload = json.dumps(body).encode()
             t = generation_timeouts(state.tps, max_tokens)
             try:
@@ -362,6 +415,8 @@ def make_handler(state: GatewayState):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(data)
+                if resp.status == 200:
+                    self._journal(origin, body, data, stream=False)
                 return
             self.send_response(resp.status)
             self._cors(origin)
@@ -372,6 +427,7 @@ def make_handler(state: GatewayState):
             self.close_connection = True
             deadline = time.monotonic() + t["total"]
             first = True
+            captured = bytearray()
             try:
                 while time.monotonic() < deadline:
                     chunk = resp.read1(65536)
@@ -382,10 +438,30 @@ def make_handler(state: GatewayState):
                         first = False
                     self.wfile.write(chunk)
                     self.wfile.flush()
+                    if state.identity is not None and len(captured) < 4 * 1024 * 1024:
+                        captured += chunk
             except (OSError, http.client.HTTPException):
                 pass
             finally:
                 conn.close()
+            self._journal(origin, body, bytes(captured), stream=True)
+
+        def _journal(self, origin, body, data, stream):
+            """Append the last user turn and the reply to this origin's memory scope (only if enabled)."""
+            mem = state.identity
+            if mem is None or not mem.journal_enabled or self.path != "/v1/chat/completions" or not body:
+                return
+            from .identity import extract_reply
+            user = next((m for m in reversed(body.get("messages") or [])
+                         if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)), None)
+            reply = extract_reply(data, stream)
+            try:
+                if user:
+                    mem.append(origin, "user", user["content"])
+                if reply:
+                    mem.append(origin, "assistant", reply)
+            except OSError as exc:  # never fail the user's request because the journal is unavailable
+                state.announce(f"[aetherion] memory journal write failed: {exc}")
 
     return Handler
 
