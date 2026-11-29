@@ -112,9 +112,34 @@ class GatewayState:
         self.inflight = 0
         self.last_activity = time.monotonic()
         self.runtime_lock = threading.Lock()
+        # Crash recovery: a managed runtime that reports .alive() == False while marked loaded has
+        # died (crash, OOM kill). It is recorded, its stale state cleaned, and treated exactly like an
+        # idle unload: the next authorized model request reloads it with full re-verification.
+        self.crashes = 0
+        self.last_crash: dict | None = None
+
+    def _detect_crash_locked(self) -> bool:
+        rt = self.runtime
+        alive = getattr(rt, "alive", None)
+        if rt is None or not rt.loaded or alive is None or alive():
+            return False
+        self.crashes += 1
+        self.last_crash = {"at": int(time.time()), "inflight": self.inflight,
+                           "action": "model will reload on the next authorized model request"}
+        try:
+            rt.unload()  # removes the stale pid record; only ever touches the process we started
+        finally:
+            rt.loaded = False
+        self.announce("Aetherion runtime process exited unexpectedly; it will reload on the next request.")
+        return True
+
+    def detect_crash(self) -> bool:
+        with self.runtime_lock:
+            return self._detect_crash_locked()
 
     def runtime_acquire(self) -> tuple[bool, str]:
         with self.runtime_lock:
+            self._detect_crash_locked()
             if self.runtime is not None and not self.runtime.loaded:
                 res = self.runtime.load()
                 if not res.get("ready"):
@@ -300,6 +325,7 @@ def make_handler(state: GatewayState):
             if not ok:
                 return
             if self.path == "/aetherion/v1/status":
+                state.detect_crash()
                 live = self._upstream_ready()
                 acc = state.acceptance
                 accepted = bool(acc.get("model_verified") and acc.get("self_test_passed"))
@@ -313,7 +339,7 @@ def make_handler(state: GatewayState):
                                         "version": __version__, "state": st, "health": live,
                                         "accepted": accepted, "edition": acc.get("edition"),
                                         "authorized": state.authorized(self._token(), origin),
-                                        "pairing": "code-confirmation"}, origin)
+                                        "pairing": "code-confirmation", "recovered_crashes": state.crashes}, origin)
             return self._authed_proxy("GET", origin)
 
         def do_POST(self):

@@ -164,6 +164,26 @@ def _pid_matches(pid: int, binary: str) -> bool:
     return True  # other platforms: rely on the recorded pid file only
 
 
+def owned_process_alive(pid_file: Path) -> bool:
+    """True only if the recorded PID is running the recorded binary (never a reused PID)."""
+    try:
+        rec = json.loads(pid_file.read_text())
+    except (OSError, ValueError):
+        return False
+    pid = int(rec.get("pid", 0))
+    if pid <= 1:
+        return False
+    try:
+        os.waitpid(pid, os.WNOHANG)  # reap our own exited child so it is not seen as a zombie
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return _pid_matches(pid, rec.get("binary", ""))
+
+
 def stop(pid_file: Path, grace: float = 10.0) -> dict:
     """Stop only the process we started (recorded PID + matching binary); never pkill."""
     try:

@@ -342,6 +342,111 @@ class IdleUnloadTests(unittest.TestCase):
         self.assertFalse(st.idle)
 
 
+class CrashRecoveryTests(unittest.TestCase):
+    """A managed llama-server that dies while loaded is detected and reloaded on the next request."""
+
+    class Crashable(FakeRuntime):
+        def __init__(self, ok=True):
+            super().__init__(ok)
+            self.running = True
+
+        def alive(self):
+            return self.running
+
+        def load(self):
+            res = super().load()
+            if res.get("ready"):
+                self.running = True
+            return res
+
+    def state(self, rt, idle=0):
+        return gateway.GatewayState(port=0, upstream_port=None, upstream_key="k", owner_token="o",
+                                    allowed_origins=["https://aifreedomtrust.com"], runtime=rt,
+                                    idle_unload_seconds=idle, announce=lambda _m: None,
+                                    acceptance={"model_verified": True, "self_test_passed": True})
+
+    def test_no_crash_while_alive(self):
+        rt = self.Crashable()
+        st = self.state(rt)
+        self.assertFalse(st.detect_crash())
+        self.assertEqual((st.crashes, rt.unloads), (0, 0))
+
+    def test_crash_is_recorded_cleaned_and_reloaded_on_next_request(self):
+        rt = self.Crashable()
+        st = self.state(rt)  # idle unload disabled: recovery must still work
+        rt.running = False
+        self.assertTrue(st.detect_crash())
+        self.assertTrue(st.idle)
+        self.assertEqual((st.crashes, rt.unloads), (1, 1))
+        self.assertFalse(st.detect_crash(), "one crash is counted once")
+        ok, _ = st.runtime_acquire()
+        self.assertTrue(ok)
+        self.assertEqual(rt.loads, 1)
+        self.assertFalse(st.idle)
+        st.runtime_release()
+
+    def test_acquire_detects_crash_itself(self):
+        rt = self.Crashable()
+        st = self.state(rt)
+        rt.running = False
+        ok, _ = st.runtime_acquire()
+        self.assertTrue(ok)
+        self.assertEqual((st.crashes, rt.loads), (1, 1))
+        st.runtime_release()
+
+    def test_failed_recovery_reload_is_reported_not_hidden(self):
+        rt = self.Crashable(ok=False)
+        st = self.state(rt)
+        rt.running = False
+        ok, reason = st.runtime_acquire()
+        self.assertFalse(ok)
+        self.assertIn("headroom", reason)
+        self.assertTrue(st.idle)
+
+    def test_runtime_without_alive_probe_is_never_declared_crashed(self):
+        rt = FakeRuntime()
+        st = self.state(rt)
+        self.assertFalse(st.detect_crash())
+
+    def test_status_reports_idle_and_crash_count_after_crash(self):
+        rt = self.Crashable()
+        st = self.state(rt)
+        srv = gateway.serve(st)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            rt.running = False
+            conn = http.client.HTTPConnection("127.0.0.1", st.port, timeout=5)
+            conn.request("GET", "/aetherion/v1/status", headers={"Host": f"127.0.0.1:{st.port}"})
+            body = json.loads(conn.getresponse().read())
+            self.assertEqual((body["state"], body["recovered_crashes"]), ("idle", 1))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class OwnedProcessTests(unittest.TestCase):
+    def test_alive_only_for_recorded_running_binary(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from aetherion_bootstrap import service
+        sleep = shutil.which("sleep")
+        with tempfile.TemporaryDirectory() as d:
+            pid_file = Path(d) / "llama-server.pid"
+            self.assertFalse(service.owned_process_alive(pid_file), "no pid file")
+            proc = subprocess.Popen([sleep, "30"])
+            try:
+                pid_file.write_text(json.dumps({"pid": proc.pid, "binary": sleep}))
+                self.assertTrue(service.owned_process_alive(pid_file))
+                pid_file.write_text(json.dumps({"pid": proc.pid, "binary": "/nonexistent/llama-server"}))
+                self.assertFalse(service.owned_process_alive(pid_file), "a PID running another binary is not ours")
+                pid_file.write_text(json.dumps({"pid": proc.pid, "binary": sleep}))
+            finally:
+                proc.kill()
+                proc.wait()
+            self.assertFalse(service.owned_process_alive(pid_file), "exited process")
+
+
 class TransactionalSwitchTests(unittest.TestCase):
     def setUp(self):
         self.target = hardware.detect()["target"]

@@ -335,11 +335,17 @@ class _ManagedRuntime:
         service.stop(self.layout.run / "llama-server.pid")
         self.loaded = False
 
+    def alive(self) -> bool:
+        """True while the llama-server we started (recorded PID + matching binary) is running."""
+        return service.owned_process_alive(self.layout.run / "llama-server.pid")
+
 
 def _idle_watch(gw, stop_event) -> None:
     pressure = resources.IdlePressure()
-    while not stop_event.wait(max(1.0, min(15.0, gw.idle_unload_seconds / 4))):
+    interval = max(1.0, min(15.0, gw.idle_unload_seconds / 4)) if gw.idle_unload_seconds else 15.0
+    while not stop_event.wait(interval):
         low = pressure.observe(hardware.memory())
+        gw.detect_crash()
         gw.maybe_unload(pressure=low)
 
 
@@ -370,9 +376,10 @@ def cmd_serve(args) -> int:
     idle_minutes = args.idle_unload_minutes
     if idle_minutes is None:
         idle_minutes = 10 if hardware.is_android() else 0
-    if idle_minutes > 0:
-        gw.runtime = _ManagedRuntime(args, layout)
-        gw.idle_unload_seconds = idle_minutes * 60
+    # The managed runtime is always attached so a crashed llama-server is detected and reloaded on
+    # the next request; idle unloading only happens when idle_unload_seconds > 0.
+    gw.runtime = _ManagedRuntime(args, layout)
+    gw.idle_unload_seconds = idle_minutes * 60 if idle_minutes > 0 else 0
     stop_event = threading.Event()
     try:
         server = serve(gw)
@@ -471,6 +478,19 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--no-default-origins", action="store_true",
                        help="do not allow the production origins (development only)")
         s.set_defaults(func=func)
+    ac = sub.add_parser("acceptance", help="device acceptance run of the installed slot; writes an evidence record")
+    ac.add_argument("--gateway-port", type=int, default=DEFAULT_GATEWAY_PORT)
+    ac.add_argument("--upstream-port", type=int, default=DEFAULT_UPSTREAM_PORT)
+    ac.add_argument("--idle-seconds", type=float, default=20.0,
+                    help="idle-unload timeout used for the run (0 skips the idle/reload check)")
+    ac.add_argument("--origin", default=DEFAULT_ORIGINS[0], help="allowed browser origin used for the pairing check")
+    ac.add_argument("--archive", help="downloaded runtime archive to re-check against the installed digest")
+    ac.add_argument("--attest", action="store_true", help="also run `gh attestation verify` on --archive")
+    ac.add_argument("--memory-write-test", action="store_true",
+                    help="enable the memory journal for the run and verify a test phrase survives restart "
+                         "(writes one test turn to this device's journal)")
+    ac.add_argument("--out", help="record directory (default: <home>/acceptance/<UTC timestamp>)")
+    ac.set_defaults(func=lambda a: __import__("aetherion_bootstrap.acceptance", fromlist=["x"]).cmd_acceptance(a))
     mm = sub.add_parser("memory", help="model-agnostic identity and memory journal")
     mm.add_argument("action", choices=["identity", "stats", "verify"])
     mm.set_defaults(func=cmd_memory)

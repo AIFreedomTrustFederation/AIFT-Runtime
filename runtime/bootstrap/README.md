@@ -28,7 +28,16 @@ $B install --manifest M.json [--accept-license ID] [--verify]
 $B serve   [--allow-origin https://example]   # foreground: llama-server + gateway (for service managers)
 $B start | status | selftest | stop | rollback
 $B unit systemd|launchd|windows # print a service definition for review
+$B acceptance [--archive F --attest] [--idle-seconds 20] [--memory-write-test]
+                                # device acceptance of the installed slot → evidence record
 ```
+
+`serve` supervises the llama-server it starts: if that process exits unexpectedly (crash, OOM
+kill) the gateway records it (`recovered_crashes` in `/aetherion/v1/status`), reports `idle`, and
+the next authorized model request reloads it with the same SHA-256, admission and self-test checks
+as an idle reload. Only the recorded PID running the recorded binary is ever signalled.
+
+Device acceptance: see `runtime/android/acceptance/README.md`.
 
 Ports: llama-server `127.0.0.1:18080` (API key required, browser CORS disabled); gateway
 `127.0.0.1:8796` (the only browser-facing endpoint). The legacy `127.0.0.1:8080` server
