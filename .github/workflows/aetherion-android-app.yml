@@ -22,6 +22,7 @@ on:
       - "runtime/bootstrap/build-llama-cpp.sh"
       - "runtime/bootstrap/llama-cpp.lock.json"
       - "tests/fixtures/**"
+      - "tests/gateway_contract.py"
       - ".github/workflows/aetherion-android-app.yml"
   push:
     branches: [main]
@@ -93,6 +94,17 @@ jobs:
           mkdir -p "$APP/src/main/jniLibs/arm64-v8a" "$APP/src/main/assets"
           cp "$rt/bin/llama-server" "$APP/src/main/jniLibs/arm64-v8a/libllama_server.so"
           cp "$rt/LICENSE.llama.cpp" "$rt/THIRD-PARTY-NOTICES.txt" "$APP/src/main/assets/"
+
+      - name: Native executable compatibility (Android arm64)
+        run: |
+          set -euo pipefail
+          so="$APP/src/main/jniLibs/arm64-v8a/libllama_server.so"
+          hdr="$(readelf -h "$so")"; prog="$(readelf -lW "$so")"
+          grep -q "Machine:.*AArch64" <<<"$hdr"
+          grep -q "Type:.*DYN" <<<"$hdr"                      # position-independent executable
+          grep -q "Requesting program interpreter: /system/bin/linker64" <<<"$prog"
+          needed="$(python3 runtime/android/aetherion-app/check-native-elf.py "$so")"
+          { echo "### Native runtime"; echo "NEEDED: $needed; interpreter /system/bin/linker64; LOAD segments 16 KiB aligned"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fetch Gradle and verify its published SHA-256
         run: |

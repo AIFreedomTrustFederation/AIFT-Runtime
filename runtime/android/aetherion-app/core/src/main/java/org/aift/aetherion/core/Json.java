@@ -28,6 +28,44 @@ public final class Json {
         return v;
     }
 
+    /** Serialize Maps, Lists, Strings, Numbers, Booleans and null (the inverse of {@link #parse}). */
+    public static String write(Object v) {
+        StringBuilder b = new StringBuilder();
+        write(v, b, 0);
+        return b.toString();
+    }
+
+    private static void write(Object v, StringBuilder b, int depth) {
+        if (depth > 64) throw new IllegalArgumentException("nesting too deep");
+        if (v == null) b.append("null");
+        else if (v instanceof String) b.append(Loopback.quote((String) v));
+        else if (v instanceof Boolean || v instanceof Long || v instanceof Integer) b.append(v);
+        else if (v instanceof Double) {
+            double d = (Double) v;
+            if (Double.isNaN(d) || Double.isInfinite(d)) throw new IllegalArgumentException("non-finite number");
+            b.append(d == Math.rint(d) && Math.abs(d) < 1e15 ? String.valueOf((long) d) : String.valueOf(d));
+        } else if (v instanceof Map) {
+            b.append('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
+                if (!first) b.append(',');
+                first = false;
+                b.append(Loopback.quote(String.valueOf(e.getKey()))).append(':');
+                write(e.getValue(), b, depth + 1);
+            }
+            b.append('}');
+        } else if (v instanceof List) {
+            b.append('[');
+            boolean first = true;
+            for (Object o : (List<?>) v) {
+                if (!first) b.append(',');
+                first = false;
+                write(o, b, depth + 1);
+            }
+            b.append(']');
+        } else throw new IllegalArgumentException("cannot serialize " + v.getClass());
+    }
+
     @SuppressWarnings("unchecked")
     public static Map<String, Object> object(Object o) {
         if (!(o instanceof Map)) throw new IllegalArgumentException("expected JSON object");

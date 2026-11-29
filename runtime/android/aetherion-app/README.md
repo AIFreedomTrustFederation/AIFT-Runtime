@@ -14,18 +14,22 @@ physical device.** No production signature exists yet.
 | Native runtime | The pinned llama.cpp `llama-server` (built by `runtime/bootstrap/build-llama-cpp.sh android-arm64`) is shipped as `lib/arm64-v8a/libllama_server.so` and executed from the app's native library directory, on 127.0.0.1:18080 with a random API key file. Model bytes are re-verified before every load. |
 | Lifecycle | States: Uninitialized, Discovering, Provisioning, Idle, Loading, Ready, Generating, Cancelling, Recovering, Degraded, Offline, Error. Memory is re-admitted at every start; nothing else is ever closed to make room. Severe thermal status refuses to load. 10 idle minutes unload the model; the next request reloads it automatically. |
 | Recovery | The supervisor only signals the process it started. A runtime crash restarts it (at most 3 times in 10 minutes, then Degraded until you act). A busy port is reported, never taken over. |
+| Browser gateway | `core/…/Gateway.java`: `aetherion-gateway/1` on **127.0.0.1:8796**, a port of the bootstrap gateway held to the same black-box contract (`tests/gateway_contract.py`, 29 checks, run against both): loopback bind, Host check, exact Origin allowlist (`https://aifreedomtrust.com`, `https://www.aifreedomtrust.com`), 6-digit pairing code shown **only on the phone** (high-priority notification and app screen) → origin-bound session token → revocation, owner token for native callers, `max_tokens` cap, adaptive timeouts, streaming pass-through, and cancellation when the browser disconnects. The private runtime (18080, API key) is never reachable without a token. If 8796 is already used (for example by the Termux runtime) the app's gateway stays off and nothing is stopped. |
+| Lifecycle on request | `core/…/SupervisedRuntime.java`: a gateway or in-app request to an idle model re-admits memory (2048 MiB floor), re-verifies the model's SHA-256, loads it and re-runs the self-test before serving; a refused reload answers `503 insufficient_resources` and stays Idle. In-flight requests block idle unload. |
 | Your data | Everything stays in the app's private storage (`allowBackup=false`). "Export diagnostics" shares a JSON status summary; "Delete all Aetherion data" removes the model, keys, logs and settings. |
 
-Not in this slice (next milestones, in order): the browser-facing **gateway** (`aetherion-gateway/1`
-on 127.0.0.1:8796 with pairing, origin allowlist and revocation, so the Universal Desktop can use
-the app), persistent Fibonacci memory, streaming chat UI, in-app upgrades and rollback, F-Droid
-metadata. Until the gateway exists the app is usable only from its own screen.
+Not in this slice (next milestones): persistent Fibonacci memory journal (the Termux gateway's
+identity layer is not ported yet), streaming chat UI, in-app upgrades and rollback, F-Droid
+metadata, an emulator or device run in CI.
 
 ## Build and test
 
 ```sh
 bash runtime/android/aetherion-app/run-core-tests.sh   # plain JVM, no SDK or network needed
 ```
+
+CI also checks the packaged runtime with `check-native-elf.py`: AArch64 PIE, `/system/bin/linker64`,
+only Android-provided libraries, and 16 KiB-aligned LOAD segments.
 
 APKs are built by `.github/workflows/aetherion-android-app.yml`: an **unsigned release APK**
 (artifact `aetherion-android-unsigned-apk`, the input of the owner-only signing workflow) and a

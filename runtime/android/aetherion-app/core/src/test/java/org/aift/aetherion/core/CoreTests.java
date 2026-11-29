@@ -27,6 +27,7 @@ public final class CoreTests {
         String catalogJson = read(new File(args[0]));
         String vectorsJson = read(new File(args[1]));
         File fakeServer = new File(args[2]);
+        File contract = new File(args[3]);
         run("json strictness", CoreTests::json);
         run("catalog parses the real bundled manifest", () -> catalog(catalogJson));
         run("admission + choice parity with the Python engine", () -> parity(catalogJson, vectorsJson));
@@ -34,6 +35,9 @@ public final class CoreTests {
         run("runtime state transitions", CoreTests::states);
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
+        run("origin allowlist parsing (port of gateway.parse_origin)", CoreTests::origins);
+        run("gateway meets the aetherion-gateway/1 contract (tests/gateway_contract.py)", () -> gatewayContract(fakeServer, contract));
+        run("gateway lifecycle: idle reload on request, memory refusal, crash recovery", () -> gatewayLifecycle(fakeServer));
         System.out.println(passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);
     }
@@ -236,11 +240,11 @@ public final class CoreTests {
 
             for (int crash = 1; crash <= Supervisor.MAX_RESTARTS; crash++) {
                 kill(s.ownedPid());
-                check(s.checkCrash(20_000), "crash " + crash + " detected");
+                check(waitCrash(s), "crash " + crash + " detected");
                 eq(RuntimeState.READY, s.state(), "recovered after crash " + crash + ": " + s.reason());
             }
             kill(s.ownedPid());
-            check(s.checkCrash(20_000), "fourth crash detected");
+            check(waitCrash(s), "fourth crash detected");
             eq(RuntimeState.DEGRADED, s.state(), "restart budget exhausted");
             check(s.reason().contains("paused"), s.reason());
             eq(Supervisor.MAX_RESTARTS + 1, s.crashes(), "crash count");
@@ -259,10 +263,119 @@ public final class CoreTests {
         }
     }
 
+    /** The JVM notices a killed child asynchronously; poll as the service's periodic tick does. */
+    static boolean waitCrash(Supervisor s) throws InterruptedException {
+        for (int i = 0; i < 100; i++) {
+            if (s.checkCrash(20_000)) return true;
+            Thread.sleep(50);
+        }
+        return false;
+    }
+
     static void kill(long pid) throws Exception {
         check(pid > 0, "owned pid known");
         ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
         for (int i = 0; i < 50 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false); i++) Thread.sleep(100);
+    }
+
+    static void origins() {
+        eq("https://aifreedomtrust.com", Origins.parse("https://aifreedomtrust.com"), "plain https");
+        eq("http://127.0.0.1:4179", Origins.parse("http://127.0.0.1:4179"), "loopback dev");
+        for (String bad : new String[] {"*", "https://*.example.com", "https://Example.com", "https://a.com/", "http://a.com",
+            "https://a.com:0", "https://u@a.com", " https://a.com", "https://a.com?x", "https://bücher.de", "https://a.com:99999"}) {
+            rejects(() -> Origins.parse(bad), bad);
+        }
+    }
+
+    static final class Rig implements AutoCloseable {
+        final File dir, codeFile;
+        final Supervisor sup;
+        final SupervisedRuntime rt;
+        final Gateway gw;
+        final String owner = "owner-token-for-tests-0123456789abcdef";
+        volatile String admitReason;
+
+        Rig(File fake) throws Exception {
+            dir = Files.createTempDirectory("gw").toFile();
+            codeFile = new File(dir, "code");
+            File model = new File(dir, "m.gguf");
+            Files.write(model.toPath(), new byte[] {1});
+            sup = new Supervisor(new Supervisor.Config(new ArrayList<>(Arrays.asList("python3", fake.getAbsolutePath())), model,
+                freePort(), new File(dir, "run/key"), 512, 2, new File(dir, "logs/llama.log")));
+            rt = new SupervisedRuntime(sup, () -> admitReason, "community", 20_000);
+            gw = new Gateway(0, Arrays.asList("https://aifreedomtrust.com", "https://www.aifreedomtrust.com"), owner, rt,
+                (origin, code, ttl) -> {
+                    try {
+                        Files.write(codeFile.toPath(), code.getBytes(StandardCharsets.US_ASCII));
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                }, 1024);
+            gw.start();
+        }
+
+        String req(String method, String path, String origin, String token, String body) throws IOException {
+            try (java.net.Socket s = new java.net.Socket(InetAddress.getByName("127.0.0.1"), gw.port())) {
+                s.setSoTimeout(60_000);
+                byte[] data = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
+                StringBuilder h = new StringBuilder(method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + gw.port() + "\r\n");
+                if (origin != null) h.append("Origin: ").append(origin).append("\r\n");
+                if (token != null) h.append("Authorization: Bearer ").append(token).append("\r\n");
+                if (body != null || method.equals("POST")) h.append("Content-Type: application/json\r\nContent-Length: ").append(data.length).append("\r\n");
+                h.append("\r\n");
+                OutputStream o = s.getOutputStream();
+                o.write(h.toString().getBytes(StandardCharsets.ISO_8859_1));
+                o.write(data);
+                o.flush();
+                return new String(s.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+
+        @Override
+        public void close() {
+            gw.stop();
+            sup.unload("test end");
+        }
+    }
+
+    static void gatewayContract(File fake, File contract) throws Exception {
+        try (Rig r = new Rig(fake)) {
+            check(r.rt.ensureLoaded() == null, "runtime loaded: " + r.sup.reason());
+            Process p = new ProcessBuilder("python3", contract.getAbsolutePath(), "--port", String.valueOf(r.gw.port()),
+                "--code-file", r.codeFile.getAbsolutePath(), "--owner-token", r.owner).inheritIO().start();
+            check(p.waitFor(300, java.util.concurrent.TimeUnit.SECONDS), "contract finished");
+            eq(0, p.exitValue(), "contract exit code");
+            eq(0, r.rt.inflight(), "no request left in flight");
+        }
+    }
+
+    static void gatewayLifecycle(File fake) throws Exception {
+        try (Rig r = new Rig(fake)) {
+            String chat = "{\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}],\"max_tokens\":8}";
+            check(r.req("GET", "/aetherion/v1/status", null, null, null).contains("\"state\":\"idle\""), "idle before first load");
+            String rep = r.req("POST", "/v1/chat/completions", null, r.owner, chat);
+            check(rep.startsWith("HTTP/1.1 200") && rep.contains("choices"), "first request loads the model: " + rep);
+            check(r.req("GET", "/aetherion/v1/status", null, null, null).contains("\"state\":\"ready\""), "ready after load");
+
+            check(r.rt.maybeUnload(0, System.currentTimeMillis() + 1), "idle unload");
+            check(r.req("GET", "/aetherion/v1/status", null, null, null).contains("\"state\":\"idle\""), "idle after unload");
+            check(Loopback.portFree(r.sup.port()), "model process ended on unload");
+            r.admitReason = "insufficient memory headroom: need ~1200 MiB, available 900 MiB minus reserve 281";
+            rep = r.req("POST", "/v1/chat/completions", null, r.owner, chat);
+            check(rep.startsWith("HTTP/1.1 503") && rep.contains("insufficient_resources"), "memory refusal: " + rep);
+            check(r.req("GET", "/aetherion/v1/status", null, null, null).contains("\"state\":\"idle\""), "still idle, nothing started");
+            r.admitReason = null;
+            rep = r.req("POST", "/v1/chat/completions", null, r.owner, chat);
+            check(rep.startsWith("HTTP/1.1 200"), "reload once memory is available: " + rep);
+
+            kill(r.sup.ownedPid());
+            for (int i = 0; i < 100 && r.sup.healthyNow(); i++) Thread.sleep(50); // JVM reaps the child asynchronously
+            String st = r.req("GET", "/aetherion/v1/status", null, null, null);
+            check(st.contains("\"recovered_crashes\":1") && st.contains("\"state\":\"ready\""), "crash recovered and reported: " + st);
+            rep = r.req("POST", "/v1/chat/completions", null, r.owner, chat);
+            check(rep.startsWith("HTTP/1.1 200"), "serving after crash recovery");
+            check(r.req("GET", "/v1/models", "https://aifreedomtrust.com", null, null).startsWith("HTTP/1.1 401"), "browser without token: 401");
+        }
     }
 
     static String read(File f) throws IOException {

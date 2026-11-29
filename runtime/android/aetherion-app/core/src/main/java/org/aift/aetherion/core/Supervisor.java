@@ -78,6 +78,25 @@ public final class Supervisor {
         return crashes;
     }
 
+    public int port() {
+        return cfg.port;
+    }
+
+    /** The upstream API key (local only; never sent to a browser). */
+    public synchronized String apiKey() {
+        return keyQuiet();
+    }
+
+    /** A quick live probe of our own runtime (false when not serving). */
+    public boolean healthyNow() {
+        String key;
+        synchronized (this) {
+            if (process == null || !process.isAlive()) return false;
+            key = keyQuiet();
+        }
+        return key != null && healthy(key);
+    }
+
     /** llama-server argv, mirroring the bootstrap engine's service.build_command. */
     public List<String> command() {
         List<String> c = new ArrayList<>(cfg.launcher);

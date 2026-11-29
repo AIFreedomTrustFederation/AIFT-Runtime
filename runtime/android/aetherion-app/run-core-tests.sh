@@ -11,4 +11,5 @@ javac -Xlint:all -Werror --release 11 -d "$out" "${sources[@]}"
 java -cp "$out" org.aift.aetherion.core.CoreTests \
   "$repo/runtime/bootstrap/manifests/aetherion-models.v1.json" \
   "$here/core/src/test/resources/parity-vectors.json" \
-  "$repo/tests/fixtures/fake_llama_server.py"
+  "$repo/tests/fixtures/fake_llama_server.py" \
+  "$repo/tests/gateway_contract.py"

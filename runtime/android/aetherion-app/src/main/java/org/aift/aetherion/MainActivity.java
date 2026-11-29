@@ -111,6 +111,12 @@ public final class MainActivity extends Activity {
         if (s.tokensPerSecond != null) b.append("\nMeasured: ").append(String.format("%.1f", s.tokensPerSecond)).append(" tokens/s generation");
         if (s.crashes > 0) b.append("\nRecovered from ").append(s.crashes).append(" runtime exit(s)");
         if (!s.admission.isEmpty()) b.append("\n").append(s.admission);
+        b.append("\nBrowser gateway: ").append(s.gateway);
+        if (s.pairingCode != null && System.currentTimeMillis() < s.pairingExpires) {
+            b.append("\n\nPairing code ").append(s.pairingCode).append(" for ").append(s.pairingOrigin)
+                .append(" — enter it there only if you started pairing (").append((s.pairingExpires - System.currentTimeMillis()) / 1000)
+                .append(" s left)");
+        }
         detail.setText(b.toString());
         reply.setText(s.lastReply == null ? "" : "Last local reply: " + s.lastReply);
         ui.postDelayed(this::refresh, 1000);

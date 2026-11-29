@@ -20,11 +20,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.aift.aetherion.core.Admission;
+import java.security.SecureRandom;
+import java.util.Arrays;
 import org.aift.aetherion.core.Catalog;
+import org.aift.aetherion.core.Gateway;
 import org.aift.aetherion.core.Loopback;
 import org.aift.aetherion.core.Model;
 import org.aift.aetherion.core.Provisioner;
 import org.aift.aetherion.core.RuntimeState;
+import org.aift.aetherion.core.SupervisedRuntime;
 import org.aift.aetherion.core.Supervisor;
 
 /**
@@ -39,9 +43,12 @@ public final class AetherionService extends Service {
     static final String ACTION_STOP = "org.aift.aetherion.STOP";
     static final String ACTION_DELETE = "org.aift.aetherion.DELETE";
     static final int RUNTIME_PORT = 18080; // same reserved upstream port as the bootstrap engine
+    static final int GATEWAY_PORT = 8796;  // the only browser-facing endpoint (aetherion-gateway/1)
+    static final java.util.List<String> ORIGINS = Arrays.asList("https://aifreedomtrust.com", "https://www.aifreedomtrust.com");
     static final long IDLE_UNLOAD_MS = 10 * 60 * 1000L;
     static final long READY_TIMEOUT_MS = 180_000L;
     private static final String CHANNEL = "aetherion-runtime";
+    private static final String PAIRING_CHANNEL = "aetherion-pairing";
 
     /** Snapshot read by the activity (no IPC: same process). */
     static final class Status {
@@ -52,12 +59,15 @@ public final class AetherionService extends Service {
         volatile long downloadDone, downloadTotal;
         volatile int crashes;
         volatile String admission = "";
+        volatile String gateway = "off";
+        volatile String pairingCode, pairingOrigin;
+        volatile long pairingExpires;
     }
 
     static final Status STATUS = new Status();
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
-    private volatile Supervisor supervisor;
-    private volatile long lastActivity;
+    private volatile SupervisedRuntime runtime;
+    private volatile Gateway gateway;
     private volatile boolean cancelDownload;
 
     @Override
@@ -65,6 +75,7 @@ public final class AetherionService extends Service {
         super.onCreate();
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Aetherion runtime", NotificationManager.IMPORTANCE_LOW));
+        nm.createNotificationChannel(new NotificationChannel(PAIRING_CHANNEL, "Aetherion pairing codes", NotificationManager.IMPORTANCE_HIGH));
         worker.scheduleWithFixedDelay(this::tick, 30, 30, TimeUnit.SECONDS);
         if (installed() != null && STATUS.state == RuntimeState.UNINITIALIZED) set(RuntimeState.IDLE, "ready to start");
     }
@@ -84,8 +95,10 @@ public final class AetherionService extends Service {
     @Override
     public void onDestroy() {
         worker.shutdownNow();
-        Supervisor s = supervisor;
-        if (s != null) s.unload("service stopped");
+        Gateway g = gateway;
+        if (g != null) g.stop();
+        SupervisedRuntime r = runtime;
+        if (r != null) r.supervisor().unload("service stopped");
         super.onDestroy();
     }
 
@@ -153,92 +166,152 @@ public final class AetherionService extends Service {
         }
     }
 
+    /** Build the runtime for the installed model (once) with full re-admission before every load. */
+    private SupervisedRuntime runtimeFor(Model m) {
+        SupervisedRuntime r = runtime;
+        if (r != null) return r;
+        File model = new File(modelsDir(), m.sha256 + ".gguf");
+        Admission.Launch l0 = Admission.launch(m, AndroidDevice.measure(this, modelsDir()));
+        File binary = new File(getApplicationInfo().nativeLibraryDir, "libllama_server.so");
+        Supervisor sup = new Supervisor(new Supervisor.Config(Collections.singletonList(binary.getAbsolutePath()), model,
+            RUNTIME_PORT, new File(getFilesDir(), "run/llama-api-key"), l0.context, l0.threads,
+            new File(getFilesDir(), "logs/llama.log")));
+        r = new SupervisedRuntime(sup, () -> readmit(m, model), m.edition, READY_TIMEOUT_MS);
+        runtime = r;
+        return r;
+    }
+
+    /** Port of the bootstrap start gates: verified bytes, thermal, the 2048 MiB floor and the full estimate. */
+    private String readmit(Model m, File model) {
+        set(RuntimeState.LOADING, "verifying the model and checking free memory");
+        try {
+            if (!model.isFile() || model.length() != m.size || !m.sha256.equals(Provisioner.sha256(model))) {
+                return "installed model failed SHA-256 verification; run setup again";
+            }
+        } catch (IOException e) {
+            return "cannot read the installed model: " + e.getMessage();
+        }
+        if (AndroidDevice.tooHot(this)) return "device is too hot to load the model; try again when it cools down";
+        Admission.Device d = AndroidDevice.measure(this, modelsDir());
+        Admission.Launch l = Admission.launch(m, d);
+        if (!l.allowed) {
+            return "insufficient memory headroom: need " + l.requiredMib + " MiB available, have " + d.availableMib
+                + " MiB; Aetherion does not close other apps to make room";
+        }
+        return Admission.admit(m, l.context, d, null);
+    }
+
+    /** Start the browser gateway on 127.0.0.1:8796 (only if that port is free; nothing is ever stopped). */
+    private void ensureGateway(SupervisedRuntime r) {
+        if (gateway != null) return;
+        if (!Loopback.portFree(GATEWAY_PORT)) {
+            STATUS.gateway = "off: 127.0.0.1:" + GATEWAY_PORT + " is used by another process (for example the Termux runtime); it was not touched";
+            return;
+        }
+        try {
+            Gateway g = new Gateway(GATEWAY_PORT, ORIGINS, ownerToken(), r, this::announcePairing, 1024);
+            g.start();
+            gateway = g;
+            STATUS.gateway = "on: http://127.0.0.1:" + GATEWAY_PORT + " (paired browsers only)";
+        } catch (IOException | RuntimeException e) {
+            STATUS.gateway = "off: " + e.getMessage();
+        }
+    }
+
+    private void announcePairing(String origin, String code, int ttl) {
+        STATUS.pairingCode = code;
+        STATUS.pairingOrigin = origin;
+        STATUS.pairingExpires = System.currentTimeMillis() + ttl * 1000L;
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, PAIRING_CHANNEL).setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("Aetherion pairing code " + code)
+            .setContentText(origin + " asks to use Aetherion. Enter the code there only if you started this. Valid " + ttl + " s.")
+            .setContentIntent(open).setAutoCancel(true).setTimeoutAfter(ttl * 1000L).build();
+        getSystemService(NotificationManager.class).notify(2, n);
+    }
+
+    private String ownerToken() throws IOException {
+        File f = new File(getFilesDir(), "run/gateway-token");
+        if (f.isFile()) return new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+        f.getParentFile().mkdirs();
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        String t = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+        java.nio.file.Files.write(f.toPath(), t.getBytes(StandardCharsets.UTF_8));
+        return t;
+    }
+
     private boolean startRuntime() {
-        Supervisor s = supervisor;
-        if (s != null && s.state().servesInference()) return true;
         Model m = installed();
         if (m == null) {
             set(RuntimeState.UNINITIALIZED, "set up Aetherion first");
             return false;
         }
-        File model = new File(modelsDir(), m.sha256 + ".gguf");
-        set(RuntimeState.LOADING, "verifying the model before loading");
-        try {
-            if (!model.isFile() || model.length() != m.size || !m.sha256.equals(Provisioner.sha256(model))) {
-                set(RuntimeState.DEGRADED, "installed model failed SHA-256 verification; run setup again");
-                return false;
-            }
-        } catch (IOException e) {
-            set(RuntimeState.DEGRADED, "cannot read the installed model: " + e.getMessage());
-            return false;
-        }
-        if (AndroidDevice.tooHot(this)) {
-            set(RuntimeState.DEGRADED, "device is too hot to load the model; try again when it cools down");
-            return false;
-        }
-        // Re-admit against memory available NOW (launch floor + full estimate). Nothing else is stopped.
-        Admission.Device d = AndroidDevice.measure(this, modelsDir());
-        Admission.Launch l = Admission.launch(m, d);
-        String why = l.allowed ? Admission.admit(m, l.context, d, null) : null;
-        if (!l.allowed || why != null) {
-            set(RuntimeState.DEGRADED, (why != null ? why : "need " + l.requiredMib + " MiB available, have " + d.availableMib
-                + " MiB") + "; Aetherion does not close other apps to make room");
-            return false;
-        }
-        File binary = new File(getApplicationInfo().nativeLibraryDir, "libllama_server.so");
-        s = new Supervisor(new Supervisor.Config(Collections.singletonList(binary.getAbsolutePath()), model, RUNTIME_PORT,
-            new File(getFilesDir(), "run/llama-api-key"), l.context, l.threads, new File(getFilesDir(), "logs/llama.log")));
-        supervisor = s;
-        boolean ok = s.start(READY_TIMEOUT_MS);
+        SupervisedRuntime r = runtimeFor(m);
+        ensureGateway(r);
+        String why = r.ensureLoaded();
         sync();
-        if (!ok) return false;
-        Supervisor.SelfTest t = s.selfTest(120_000);
-        if (!t.passed) {
-            s.unload("self-test failed: " + t.error);
-            set(RuntimeState.DEGRADED, "the runtime started but its self-test failed: " + t.error);
+        if (why != null) {
+            if (r.supervisor().state() == RuntimeState.IDLE || r.supervisor().state() == RuntimeState.LOADING) {
+                set(RuntimeState.DEGRADED, why);
+            }
             return false;
         }
-        STATUS.tokensPerSecond = t.tokensPerSecond;
-        STATUS.promptTokensPerSecond = t.promptTokensPerSecond;
-        lastActivity = System.currentTimeMillis();
-        set(RuntimeState.READY, "model loaded, verified and answering on this device (context " + l.context + ")");
+        STATUS.tokensPerSecond = r.tokensPerSecond();
+        set(RuntimeState.READY, "model loaded, verified and answering on this device");
         return true;
     }
 
-    /** A request loads the model automatically if it is idle. */
+    /** A request loads the model automatically if it is idle (same path the gateway uses). */
     private void test() {
-        if (!startRuntime()) return;
-        Supervisor s = supervisor;
-        set(RuntimeState.GENERATING, "generating locally");
-        Supervisor.SelfTest t = s.selfTest(120_000);
-        lastActivity = System.currentTimeMillis();
-        STATUS.lastReply = t.passed ? t.text : "failed: " + t.error;
-        STATUS.tokensPerSecond = t.tokensPerSecond;
-        STATUS.promptTokensPerSecond = t.promptTokensPerSecond;
-        if (s.state().servesInference()) set(RuntimeState.READY, "model loaded and answering");
-        else sync();
+        Model m = installed();
+        if (m == null) {
+            set(RuntimeState.UNINITIALIZED, "set up Aetherion first");
+            return;
+        }
+        SupervisedRuntime r = runtimeFor(m);
+        ensureGateway(r);
+        String why = r.acquire();
+        if (why != null) {
+            set(RuntimeState.DEGRADED, why);
+            return;
+        }
+        try {
+            set(RuntimeState.GENERATING, "generating locally");
+            Supervisor.SelfTest t = r.supervisor().selfTest(120_000);
+            STATUS.lastReply = t.passed ? t.text : "failed: " + t.error;
+            STATUS.tokensPerSecond = t.tokensPerSecond;
+            STATUS.promptTokensPerSecond = t.promptTokensPerSecond;
+        } finally {
+            r.release();
+        }
+        sync();
     }
 
     private void tick() {
-        Supervisor s = supervisor;
-        if (s == null) return;
-        if (s.checkCrash(READY_TIMEOUT_MS)) {
-            sync();
+        SupervisedRuntime r = runtime;
+        if (r == null) return;
+        r.detectCrash(); // bounded restart (3 per 10 minutes), then Degraded until you act
+        if (r.maybeUnload(IDLE_UNLOAD_MS, System.currentTimeMillis())) {
+            set(RuntimeState.IDLE, "unloaded after 10 idle minutes to save memory and battery; your next request reloads it");
             return;
         }
-        if (s.state() == RuntimeState.READY && System.currentTimeMillis() - lastActivity > IDLE_UNLOAD_MS) {
-            unload("unloaded after 10 idle minutes to save memory and battery; your next request reloads it");
-        }
+        sync();
     }
 
     private void unload(String why) {
-        Supervisor s = supervisor;
-        if (s != null) s.unload(why);
+        SupervisedRuntime r = runtime;
+        if (r != null) r.supervisor().unload(why);
+        Gateway g = gateway;
+        gateway = null;
+        if (g != null) g.stop();
+        STATUS.gateway = "off";
         set(installed() != null ? RuntimeState.IDLE : RuntimeState.UNINITIALIZED, why);
     }
 
     private void deleteAll() {
         unload("deleting data");
+        runtime = null;
         deleteTree(modelsDir());
         deleteTree(new File(getFilesDir(), "run"));
         deleteTree(new File(getFilesDir(), "logs"));
@@ -251,10 +324,10 @@ public final class AetherionService extends Service {
 
     // --- helpers ----------------------------------------------------------------------------
     private void sync() {
-        Supervisor s = supervisor;
-        if (s != null) {
-            STATUS.crashes = s.crashes();
-            set(s.state(), s.reason());
+        SupervisedRuntime r = runtime;
+        if (r != null) {
+            STATUS.crashes = r.crashes();
+            set(r.supervisor().state(), r.supervisor().reason());
         }
     }
 
@@ -308,7 +381,7 @@ public final class AetherionService extends Service {
             + ",\"state\":\"" + s.state + "\",\"reason\":" + Loopback.quote(String.valueOf(s.reason))
             + ",\"model\":" + Loopback.quote(String.valueOf(s.modelId)) + ",\"admission\":" + Loopback.quote(s.admission)
             + ",\"generation_tokens_per_second\":" + s.tokensPerSecond + ",\"prompt_tokens_per_second\":"
-            + s.promptTokensPerSecond + ",\"crashes\":" + s.crashes + ",\"physical_acceptance\":false,"
+            + s.promptTokensPerSecond + ",\"crashes\":" + s.crashes + ",\"gateway\":" + Loopback.quote(s.gateway) + ",\"physical_acceptance\":false,"
             + "\"note\":\"app diagnostics, not an acceptance record\"}";
     }
 }
