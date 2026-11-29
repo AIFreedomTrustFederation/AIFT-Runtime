@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -55,6 +56,46 @@ class HardwareTests(unittest.TestCase):
     def test_parse_meminfo(self):
         mem = hardware.parse_meminfo("MemTotal:       16386048 kB\nMemFree: 1000 kB\nMemAvailable:    8193024 kB\n")
         self.assertEqual(mem, {"total_mib": 16002, "available_mib": 8001})
+
+    def test_native_android_python_reads_meminfo(self):
+        with mock.patch.object(hardware.sys, "platform", "android"), \
+             mock.patch.object(hardware.Path, "read_text", return_value=(
+                 "MemTotal: 5767168 kB\nMemAvailable: 1468006 kB\n")), \
+             mock.patch.object(hardware.subprocess, "run") as run:
+            self.assertEqual(hardware.memory(),
+                             {"total_mib": 5632, "available_mib": 1433})
+            run.assert_not_called()
+
+    def test_android_meminfo_denied_falls_back_to_free_kib(self):
+        output = ("              total used free shared buff/cache available\n"
+                  "Mem: 5767168 3984588 135168 27648 1647412 1468006\n"
+                  "Swap: 4194304 2516582 1677722\n")
+        with mock.patch.object(hardware.sys, "platform", "android"), \
+             mock.patch.object(hardware.Path, "read_text", side_effect=PermissionError), \
+             mock.patch.object(hardware.shutil, "which", return_value="/termux/bin/free"), \
+             mock.patch.object(hardware.subprocess, "run",
+                               return_value=mock.Mock(stdout=output)) as run:
+            self.assertEqual(hardware.memory(),
+                             {"total_mib": 5632, "available_mib": 1433})
+            self.assertEqual(run.call_args.args[0], ["/termux/bin/free", "-k"])
+
+    def test_free_parser_rejects_unknown_or_invalid_memory(self):
+        unknown = {"total_mib": None, "available_mib": None}
+        for output in ("", "total free\nMem: 100 10",
+                       "total available\nMem: 100 101",
+                       "total available\nMem: 100 -1",
+                       "total available\nSwap: 100 50"):
+            self.assertEqual(hardware.parse_free_kib(output), unknown)
+        self.assertEqual(hardware.parse_free_kib(
+            "total available\nMem: 1024 0"),
+            {"total_mib": 1, "available_mib": 0})
+
+    def test_android_memory_unknown_stays_unknown(self):
+        with mock.patch.object(hardware.sys, "platform", "android"), \
+             mock.patch.object(hardware.Path, "read_text", side_effect=PermissionError), \
+             mock.patch.object(hardware.shutil, "which", return_value=None):
+            self.assertEqual(hardware.memory(),
+                             {"total_mib": None, "available_mib": None})
 
     def test_profile_boundaries(self):
         self.assertEqual(hardware.select_profile(None), "lightweight")
