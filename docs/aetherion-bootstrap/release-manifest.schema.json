@@ -1,0 +1,584 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AIFreedomTrustFederation/AIFT-Runtime/docs/aetherion-bootstrap/release-manifest.schema.json",
+  "title": "aift.aetherion.release-manifest.v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "channel"
+  ],
+  "properties": {
+    "schema": {
+      "const": "aift.aetherion.release-manifest.v1"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "channel": {
+      "enum": [
+        "stable",
+        "preview",
+        "test"
+      ]
+    },
+    "defaults": {
+      "type": "object",
+      "description": "Locked per-profile default model ids per edition. Each id must be a release-eligible model of that edition whose profile does not exceed the key.",
+      "propertyNames": {
+        "enum": [
+          "community",
+          "research",
+          "genesis"
+        ]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "propertyNames": {
+          "enum": [
+            "lightweight",
+            "mobile",
+            "standard",
+            "advanced",
+            "professional",
+            "workstation"
+          ]
+        },
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        }
+      }
+    },
+    "runtimes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/runtime"
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/model"
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "runtimes"
+      ],
+      "properties": {
+        "runtimes": {
+          "minItems": 1
+        }
+      }
+    },
+    {
+      "required": [
+        "models"
+      ],
+      "properties": {
+        "models": {
+          "minItems": 1
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "license": {
+      "type": "object",
+      "required": [
+        "id",
+        "redistribution"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string"
+        },
+        "redistribution": {
+          "enum": [
+            "allowed",
+            "conditional",
+            "forbidden",
+            "unknown"
+          ]
+        },
+        "requires_acceptance": {
+          "type": "boolean"
+        },
+        "commercial_use": {
+          "type": "boolean"
+        },
+        "notice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "github-attestation",
+            "sigstore-bundle",
+            "none"
+          ]
+        },
+        "repository": {
+          "type": "string"
+        },
+        "bundle_url": {
+          "type": "string"
+        },
+        "verify": {
+          "type": "string"
+        }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "required": [
+        "urls",
+        "sha256",
+        "size",
+        "license"
+      ],
+      "properties": {
+        "urls": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^https://"
+          }
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 68719476736
+        },
+        "license": {
+          "$ref": "#/$defs/license"
+        },
+        "provenance": {
+          "$ref": "#/$defs/provenance"
+        }
+      }
+    },
+    "runtime": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/artifact"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "target",
+        "format",
+        "entrypoint"
+      ],
+      "properties": {
+        "target": {
+          "type": "string",
+          "pattern": "^(linux|android|macos|windows)-(x64|arm64)$"
+        },
+        "format": {
+          "enum": [
+            "tar.gz",
+            "zip",
+            "binary"
+          ]
+        },
+        "entrypoint": {
+          "type": "string",
+          "pattern": "^[^/]"
+        },
+        "upstream": {
+          "type": "object"
+        }
+      }
+    },
+    "model": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/artifact"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "id",
+        "base_model",
+        "format",
+        "quantization",
+        "profile",
+        "min_hardware",
+        "record"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "base_model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "format": {
+          "const": "gguf"
+        },
+        "quantization": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,32}$"
+        },
+        "profile": {
+          "enum": [
+            "lightweight",
+            "mobile",
+            "standard",
+            "advanced",
+            "professional",
+            "workstation"
+          ]
+        },
+        "context_default": {
+          "type": "integer",
+          "minimum": 256
+        },
+        "min_hardware": {
+          "type": "object",
+          "required": [
+            "ram_mib",
+            "disk_mib"
+          ],
+          "properties": {
+            "ram_mib": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "disk_mib": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "arch": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "x64",
+                  "arm64"
+                ]
+              }
+            }
+          }
+        },
+        "chat_template": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,31}$",
+          "description": "llama.cpp built-in template name; overrides a GGUF template the runtime cannot parse"
+        },
+        "resources": {
+          "type": "object",
+          "description": "Resource-manager inputs (SPEC §14). Optional; without it the bootstrap uses conservative fallbacks.",
+          "properties": {
+            "kv_bytes_per_token": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "f16 K+V bytes per context token from the GGUF header geometry"
+            },
+            "context_max": {
+              "type": "integer",
+              "minimum": 256
+            },
+            "overhead_mib": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "measured runtime overhead: peak RSS - weights - KV"
+            },
+            "overhead_evidence": {
+              "type": "string"
+            },
+            "kv_basis": {
+              "type": "string"
+            }
+          }
+        },
+        "record": {
+          "$ref": "#/$defs/record"
+        }
+      }
+    },
+    "https": {
+      "type": "string",
+      "pattern": "^https://"
+    },
+    "record": {
+      "title": "aift.aetherion.model-record.v1",
+      "type": "object",
+      "description": "Provenance and licensing record. A model without a valid record that is release-eligible for the selected edition is never installed.",
+      "required": [
+        "schema",
+        "edition",
+        "origin",
+        "sha256",
+        "size",
+        "license",
+        "permitted_purposes",
+        "redistribution_allowed",
+        "attribution",
+        "training_provenance",
+        "modifications",
+        "release_eligible"
+      ],
+      "properties": {
+        "schema": {
+          "const": "aift.aetherion.model-record.v1"
+        },
+        "edition": {
+          "enum": [
+            "community",
+            "research",
+            "genesis"
+          ]
+        },
+        "origin": {
+          "type": "object",
+          "required": [
+            "repo",
+            "revision",
+            "file"
+          ],
+          "properties": {
+            "host": {
+              "enum": [
+                "huggingface"
+              ]
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[^/\\s]+/[^/\\s]+$"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "file": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256",
+          "description": "must equal the model artifact sha256"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "must equal the model artifact size"
+        },
+        "license": {
+          "type": "object",
+          "required": [
+            "id",
+            "url",
+            "text_url",
+            "text_sha256",
+            "text_size"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "must equal the artifact license id"
+            },
+            "url": {
+              "$ref": "#/$defs/https"
+            },
+            "text_url": {
+              "$ref": "#/$defs/https"
+            },
+            "text_sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "text_size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1048576
+            }
+          }
+        },
+        "permitted_purposes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "commercial",
+              "research",
+              "evaluation",
+              "education",
+              "personal"
+            ]
+          }
+        },
+        "redistribution_allowed": {
+          "type": "boolean"
+        },
+        "attribution": {
+          "type": "object",
+          "required": [
+            "notice_required"
+          ],
+          "properties": {
+            "notice_required": {
+              "type": "boolean"
+            },
+            "notice_text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "display": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "training_provenance": {
+          "type": "object",
+          "required": [
+            "base_model",
+            "developer"
+          ],
+          "properties": {
+            "base_model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "developer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "data": {
+              "type": "string"
+            },
+            "card_url": {
+              "type": "string"
+            }
+          }
+        },
+        "modifications": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "by",
+              "change"
+            ],
+            "properties": {
+              "by": {
+                "type": "string"
+              },
+              "change": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "release_eligible": {
+          "type": "boolean"
+        },
+        "evaluation": {
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "edition": {
+                "const": "community"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "license": {
+                "properties": {
+                  "id": {
+                    "enum": [
+                      "Apache-2.0",
+                      "MIT",
+                      "BSD-3-Clause"
+                    ]
+                  }
+                }
+              },
+              "permitted_purposes": {
+                "contains": {
+                  "const": "commercial"
+                }
+              },
+              "redistribution_allowed": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "edition": {
+                "const": "research"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "permitted_purposes": {
+                "not": {
+                  "contains": {
+                    "const": "commercial"
+                  }
+                }
+              },
+              "attribution": {
+                "properties": {
+                  "notice_required": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "notice_text"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
