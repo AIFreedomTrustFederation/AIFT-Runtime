@@ -41,7 +41,9 @@ Install root: `$AETHERION_HOME`, else `~/.aetherion` (Termux), `~/.local/share/a
 
 No model weights are published or uploaded. `aetherion.gguf` (byte-identical to
 Qwen2.5-3B-Instruct Q4_K_M, Qwen Research License) is not in any manifest until the owner
-decides on license and redistribution. Release publishing is manual and draft-only.
+decides on license and redistribution. Release publishing is manual and draft-only: the draft job refuses any ref but `refs/heads/main`,
+verifies the runtime attestations from the same run, attests the exact manifest and SHA256SUMS it
+uploads, refuses existing releases, and confirms the result is a draft. A human publishes.
 
 ## Resource admission (initial policy)
 

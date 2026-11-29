@@ -3,7 +3,7 @@ name: Aetherion runtime build
 # Builds a CPU-only, loopback-only llama-server for each Aetherion runtime target,
 # runs the bootstrap engine end to end on linux-x64 with a tiny Apache-2.0 model,
 # and records GitHub artifact attestations (SLSA build provenance).
-# Publishing is manual (workflow_dispatch) and DRAFT-ONLY. No model weights are
+# Publishing is manual (workflow_dispatch from main only) and DRAFT-ONLY. No model weights are
 # ever uploaded by this workflow.
 
 on:
@@ -15,6 +15,7 @@ on:
       - "tests/test_aetherion_resources.py"
       - "tests/test_aetherion_identity.py"
       - "tests/test_aetherion_release_bundle.py"
+      - "tests/test_aetherion_release_workflow.py"
       - ".github/workflows/aetherion-runtime-build.yml"
   push:
     branches: [main]
@@ -179,14 +180,34 @@ jobs:
           if-no-files-found: error
 
   draft-release:
-    name: draft release (manual only)
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_draft && inputs.release_tag != ''
+    # Manual, DRAFT-ONLY, main-only. Every guard fails closed: a dispatch from any ref other than
+    # refs/heads/main, a malformed tag, an existing release, an unattested runtime archive, or a
+    # release that does not come back as a draft fails the job. The exact manifest and SHA256SUMS
+    # uploaded to the draft are attested before the draft is created. Publishing is a human action.
+    name: draft release (manual, main only)
+    needs: [build, release-bundle]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Refuse anything but a manual dispatch from main (fail closed)
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test "$EVENT" = "workflow_dispatch" || { echo "draft release: event $EVENT refused" >&2; exit 1; }
+          if [ "$REF_TYPE" != "branch" ] || [ "$REF" != "refs/heads/main" ]; then
+            echo "draft release: only refs/heads/main may create a draft (got $REF)" >&2; exit 1
+          fi
+          printf '%s' "$TAG" | grep -Eq '^aetherion-runtime-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+            || { echo "draft release: tag must look like aetherion-runtime-v0.1.0" >&2; exit 1; }
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -197,20 +218,49 @@ jobs:
           pattern: aetherion-runtime-*
           path: dist
           merge-multiple: true
+      - name: Verify runtime archive attestations from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for f in dist/aetherion-runtime-*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+              --source-ref refs/heads/main --deny-self-hosted-runners \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/aetherion-runtime-build.yml"
+          done
       - name: Assemble release bundle
         env:
           TAG: ${{ inputs.release_tag }}
         run: |
+          set -euo pipefail
           python3 runtime/bootstrap/assemble-release-bundle.py --version "$TAG" \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG" \
             --artifacts dist --out bundle
           (cd bundle && sha256sum -c SHA256SUMS)
+          if find bundle -name '*.gguf' | grep -q .; then echo "weights in bundle" >&2; exit 1; fi
+      - name: Attest the draft-release manifest and checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            bundle/aetherion-release-manifest.json
+            bundle/SHA256SUMS
+      - name: Refuse to touch an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "draft release: $TAG already exists; refusing to modify it" >&2; exit 1
+          fi
       - name: Create DRAFT pre-release (never published automatically)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
         run: |
+          set -euo pipefail
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --target "$GITHUB_SHA" \
             --title "Aetherion runtime $TAG (draft)" \
             --notes-file bundle/NOTICE.md \
             bundle/*
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" \
+            || { echo "draft release: $TAG is not a draft" >&2; exit 1; }
