@@ -25,6 +25,38 @@ def sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+class StateDurabilityTests(unittest.TestCase):
+    def test_corrupt_state_is_not_an_empty_installation(self):
+        from aetherion_bootstrap import install
+        with tempfile.TemporaryDirectory() as temp:
+            layout = install.Layout(Path(temp))
+            for bad in (b"{", b"[]", b'{"schema":"unknown"}'):
+                layout.state_file.write_bytes(bad)
+                with self.assertRaises(RuntimeError):
+                    install.read_state(layout)
+                self.assertEqual(layout.state_file.read_bytes(), bad)
+
+    def test_failed_replace_preserves_current_and_staged_records(self):
+        from unittest.mock import patch
+        from aetherion_bootstrap import install
+        with tempfile.TemporaryDirectory() as temp:
+            layout = install.Layout(Path(temp))
+            old = install.read_state(layout)
+            install.write_state(layout, old)
+            raw = layout.state_file.read_bytes()
+            candidate = dict(old, current={"model_id": "candidate"})
+            with patch.object(install.os, "replace", side_effect=OSError("injected replace failure")):
+                with self.assertRaises(OSError):
+                    install.write_state(layout, candidate)
+            self.assertEqual(layout.state_file.read_bytes(), raw)
+            staged = list(layout.home.glob(".state-*.tmp"))
+            self.assertEqual(len(staged), 1)
+            self.assertEqual(json.loads(staged[0].read_text()), candidate)
+            install.write_state(layout, candidate)
+            self.assertEqual(install.read_state(layout), candidate)
+            self.assertTrue(staged[0].exists(), "failed staging evidence preserved")
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc for process ownership")
 class UpdateDoctorTests(unittest.TestCase):
     def setUp(self):
