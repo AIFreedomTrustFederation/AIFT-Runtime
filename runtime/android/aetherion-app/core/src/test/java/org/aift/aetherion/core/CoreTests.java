@@ -365,7 +365,10 @@ public final class CoreTests {
                 "--code-file", r.codeFile.getAbsolutePath(), "--owner-token", r.owner).inheritIO().start();
             check(p.waitFor(300, java.util.concurrent.TimeUnit.SECONDS), "contract finished");
             eq(0, p.exitValue(), "contract exit code");
-            eq(0, r.rt.inflight(), "no request left in flight");
+            // A cancelled stream is released when the gateway's next write hits the closed socket
+            // (~one upstream chunk later); wait for that, bounded, instead of racing it.
+            for (int i = 0; i < 100 && r.rt.inflight() != 0; i++) Thread.sleep(50);
+            eq(0, r.rt.inflight(), "no request left in flight (within 5 s of the contract ending)");
         }
     }
 
