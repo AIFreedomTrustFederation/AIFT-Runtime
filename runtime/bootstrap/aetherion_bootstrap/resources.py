@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from . import hardware, manifest, records
@@ -320,5 +321,53 @@ def peak_rss_mib(pid: int) -> int | None:
     return None
 
 
+# Deferred startup: re-check admission at Fibonacci-spaced intervals (seconds), then every minute.
+READINESS_BACKOFF = (5, 8, 13, 21, 34, 55, 60)
+
+
+def readiness_delays():
+    """5, 8, 13, 21, 34, 55, 60, 60, ... seconds."""
+    for d in READINESS_BACKOFF:
+        yield d
+    while True:
+        yield READINESS_BACKOFF[-1]
+
+
+def is_resource_refusal(res: dict) -> bool:
+    """True only for memory refusals worth waiting out; integrity or launch failures are not retried."""
+    adm = res.get("launch_admission") or {}
+    if adm and not adm.get("allowed") and adm.get("reason") in ("insufficient_available_memory", "memory_unknown"):
+        return True
+    reason = str(res.get("reason") or "")
+    return res.get("model_verified") is True and reason.startswith(("insufficient memory headroom", "available RAM unknown"))
+
+
+def wait_until_admitted(attempt, deadline_s: float, *, sleep=time.sleep, clock=time.monotonic, on_wait=None) -> dict:
+    """Call ``attempt()`` until it is ready, it fails for a non-resource reason, or the deadline passes.
+
+    Bounded: never past ``deadline_s`` and never more often than the backoff schedule. Nothing else is
+    stopped to make room; the caller only re-checks the memory that is free at that moment.
+    """
+    start = clock()
+    res = attempt()
+    delays = readiness_delays()
+    tries = 1
+    while not res.get("ready") and is_resource_refusal(res):
+        remaining = deadline_s - (clock() - start)
+        if remaining <= 0:
+            res = dict(res, waited_seconds=round(clock() - start), attempts=tries, gave_up="deadline")
+            break
+        delay = min(next(delays), remaining)
+        if on_wait:
+            on_wait(res, delay, tries)
+        sleep(delay)
+        res = attempt()
+        tries += 1
+    else:
+        res = dict(res, waited_seconds=round(clock() - start), attempts=tries)
+    return res
+
+
 __all__ = ["sense", "thermal_state", "battery_state", "estimate", "check", "static_check", "choose", "admit",
-           "measured_overhead", "peak_rss_mib", "threads_for", "effective_profile", "reserve_mib"]
+           "measured_overhead", "peak_rss_mib", "threads_for", "effective_profile", "reserve_mib",
+           "readiness_delays", "is_resource_refusal", "wait_until_admitted"]

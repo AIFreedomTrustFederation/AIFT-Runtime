@@ -353,7 +353,16 @@ def cmd_serve(args) -> int:
     from .gateway import GatewayState, serve
     layout = _layout(args)
     cur = _current(layout)
-    res = _start_upstream(args, layout, cur)
+    wait_min = getattr(args, "wait_for_resources", 0) or 0
+
+    def _waiting(res, delay, tries):
+        adm = res.get("launch_admission") or {}
+        print(json.dumps({"event": "waiting_for_resources", "attempt": tries, "next_check_seconds": delay,
+                          "available_mib": adm.get("available_mib"), "required_mib": adm.get("required_mib"),
+                          "reason": res.get("reason")}), flush=True)
+
+    res = resources.wait_until_admitted(lambda: _start_upstream(args, layout, cur), wait_min * 60, on_wait=_waiting) \
+        if wait_min > 0 else _start_upstream(args, layout, cur)
     if not res.get("ready"):
         _print(res)
         return 5
@@ -474,6 +483,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="do not add the Aetherion identity system message to requests that have none")
         s.add_argument("--idle-unload-minutes", type=float, default=None,
                        help="unload the model after N idle minutes, reload on demand (default: 10 on Android, off elsewhere)")
+        s.add_argument("--wait-for-resources", type=float, default=0, metavar="MINUTES",
+                       help="if memory admission refuses the start, re-check at 5, 8, 13, 21, 34, 55, then 60 s "
+                            "intervals for up to MINUTES (never stops other services; default 0: fail at once)")
         s.add_argument("--allow-origin", action="append", help="extra exact origin to allow (repeatable)")
         s.add_argument("--no-default-origins", action="store_true",
                        help="do not allow the production origins (development only)")
@@ -489,6 +501,9 @@ def build_parser() -> argparse.ArgumentParser:
     ac.add_argument("--memory-write-test", action="store_true",
                     help="enable the memory journal for the run and verify a test phrase survives restart "
                          "(writes one test turn to this device's journal)")
+    ac.add_argument("--wait-for-resources", type=float, default=0, metavar="MINUTES",
+                    help="if memory admission refuses, re-check at 5, 8, 13, 21, 34, 55, then 60 s intervals for up "
+                         "to MINUTES before reporting BLOCKED (never stops other services)")
     ac.add_argument("--out", help="record directory (default: <home>/acceptance/<UTC timestamp>)")
     ac.set_defaults(func=lambda a: __import__("aetherion_bootstrap.acceptance", fromlist=["x"]).cmd_acceptance(a))
     mm = sub.add_parser("memory", help="model-agnostic identity and memory journal")

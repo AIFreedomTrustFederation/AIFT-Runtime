@@ -574,15 +574,30 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
                     "(this harness never stops it) and re-run")
             return finish()
     run.add("home_idle", "No Aetherion runtime from this home is already running", "pass")
-    hw = hardware.detect(layout.home)
-    admission = manifest.launch_admission(cur, hw)
-    ok, reason, est = resources.admit(dict(cur, ctx_size=admission["context"]), hw,
-                                      state.get("measured_overhead_mib") or {})
-    record["admission"] = {"launch_admission": admission, "resource_estimate": est, "memory": hw.get("memory")}
-    if not admission["allowed"] or not ok:
-        why = admission["reason"] if not admission["allowed"] else reason
+    def attempt():
+        hw = hardware.detect(layout.home)
+        adm = manifest.launch_admission(cur, hw)
+        ok, reason, est = resources.admit(dict(cur, ctx_size=adm["context"]), hw, state.get("measured_overhead_mib") or {})
+        return {"ready": adm["allowed"] and ok, "model_verified": True, "launch_admission": adm,
+                "reason": adm["reason"] if not adm["allowed"] else reason, "hw": hw, "est": est}
+
+    wait_min = getattr(args, "wait_for_resources", 0) or 0
+    waits = []
+    att = resources.wait_until_admitted(attempt, wait_min * 60, on_wait=lambda r, d, n: (
+        waits.append({"attempt": n, "available_mib": r["launch_admission"].get("available_mib"), "next_check_seconds": d}),
+        print(f"[WAITING] memory: {r['launch_admission'].get('available_mib')} MiB available, "
+              f"{r['launch_admission'].get('required_mib')} required; next check in {d} s", file=sys.stderr, flush=True))) \
+        if wait_min > 0 else attempt()
+    hw, admission, est = att["hw"], att["launch_admission"], att["est"]
+    ok = att["ready"]
+    reason = att["reason"]
+    record["admission"] = {"launch_admission": admission, "resource_estimate": est, "memory": hw.get("memory"),
+                           "waited": {"minutes_allowed": wait_min, "seconds": att.get("waited_seconds", 0),
+                                      "checks": waits}}
+    if not ok:
+        why = reason
         run.add("admission", "Resource admission (Android floor 2048 MiB available)", "blocked",
-                f"{why}: available {admission.get('available_mib')} MiB, required {admission.get('required_mib')} MiB. "
+                (f"waited {att.get('waited_seconds', 0)} s; " if wait_min > 0 else "") + f"{why}: available {admission.get('available_mib')} MiB, required {admission.get('required_mib')} MiB. "
                 "Nothing was launched and no other service was touched.")
         return finish()
     run.add("admission", "Resource admission", "pass",

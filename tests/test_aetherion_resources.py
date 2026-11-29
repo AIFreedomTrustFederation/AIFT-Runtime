@@ -447,6 +447,72 @@ class OwnedProcessTests(unittest.TestCase):
             self.assertFalse(service.owned_process_alive(pid_file), "exited process")
 
 
+class DeferredStartupTests(unittest.TestCase):
+    REFUSED = {"ready": False, "reason": "insufficient_available_memory", "model_verified": True,
+               "launch_admission": {"allowed": False, "reason": "insufficient_available_memory",
+                                    "available_mib": 1400, "required_mib": 2048}}
+
+    class Clock:
+        def __init__(self):
+            self.t, self.sleeps = 0.0, []
+
+        def now(self):
+            return self.t
+
+        def sleep(self, d):
+            self.sleeps.append(d)
+            self.t += d
+
+    def test_schedule_is_fibonacci_then_capped(self):
+        it = resources.readiness_delays()
+        self.assertEqual([next(it) for _ in range(9)], [5, 8, 13, 21, 34, 55, 60, 60, 60])
+
+    def test_only_memory_refusals_are_retryable(self):
+        self.assertTrue(resources.is_resource_refusal(self.REFUSED))
+        self.assertTrue(resources.is_resource_refusal({"ready": False, "model_verified": True,
+                                                       "reason": "insufficient memory headroom: need ~900 MiB"}))
+        self.assertFalse(resources.is_resource_refusal({"ready": False, "model_verified": False,
+                                                        "reason": "installed model bytes do not match the recorded SHA-256"}))
+        self.assertFalse(resources.is_resource_refusal({"ready": False, "reason": "server exited with code 1"}))
+        self.assertFalse(resources.is_resource_refusal({"ready": False, "model_verified": True, "reason": "x",
+                                                        "launch_admission": {"allowed": False,
+                                                                             "reason": "invalid_model_resource_metadata"}}))
+
+    def test_waits_and_starts_once_memory_is_free(self):
+        clock = self.Clock()
+        seq = [self.REFUSED, self.REFUSED, {"ready": True, "pid": 1}]
+        events = []
+        res = resources.wait_until_admitted(lambda: seq.pop(0), 600, sleep=clock.sleep, clock=clock.now,
+                                            on_wait=lambda r, d, n: events.append((d, n)))
+        self.assertTrue(res["ready"])
+        self.assertEqual(clock.sleeps, [5, 8])
+        self.assertEqual(events, [(5, 1), (8, 2)])
+        self.assertEqual(res["attempts"], 3)
+
+    def test_gives_up_at_the_deadline_without_overshooting(self):
+        clock = self.Clock()
+        calls = []
+        res = resources.wait_until_admitted(lambda: calls.append(1) or self.REFUSED, 30, sleep=clock.sleep, clock=clock.now)
+        self.assertFalse(res["ready"])
+        self.assertEqual(res["gave_up"], "deadline")
+        self.assertEqual(clock.sleeps, [5, 8, 13, 4], "bounded by the remaining time")
+        self.assertLessEqual(clock.t, 30)
+        self.assertEqual(len(calls), 5)
+
+    def test_integrity_failure_is_not_retried(self):
+        clock = self.Clock()
+        bad = {"ready": False, "model_verified": False, "reason": "installed model bytes do not match the recorded SHA-256"}
+        res = resources.wait_until_admitted(lambda: bad, 600, sleep=clock.sleep, clock=clock.now)
+        self.assertEqual(clock.sleeps, [])
+        self.assertFalse(res["ready"])
+
+    def test_serve_without_wait_fails_at_once(self):
+        args = cli.build_parser().parse_args(["serve"])
+        self.assertEqual(args.wait_for_resources, 0)
+        args = cli.build_parser().parse_args(["serve", "--wait-for-resources", "15"])
+        self.assertEqual(args.wait_for_resources, 15.0)
+
+
 class TransactionalSwitchTests(unittest.TestCase):
     def setUp(self):
         self.target = hardware.detect()["target"]

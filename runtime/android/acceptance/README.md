@@ -57,6 +57,17 @@ Exit codes: `0` physical PASS · `4` INCOMPLETE (physical and working, but `--ar
 | Resources | Minimum MemAvailable, peak runtime RSS / high-water, thermal zones and battery (`termux-battery-status` when installed) sampled throughout. |
 | Universal Desktop | **Manual**: open `https://aifreedomtrust.com/os/` in the device browser, allow loopback, pair, send one message, disconnect & revoke. |
 
+## Waiting for memory instead of failing
+
+On a busy phone, `--wait-for-resources MINUTES` (harness, `install-and-accept.sh` and `serve`)
+re-checks admission at 5, 8, 13, 21, 34, 55 and then every 60 seconds until the model fits or the
+time is up. Only memory refusals are retried; the 2048 MiB floor is unchanged and nothing else is
+stopped. Every check is recorded (`admission.waited` in the record, JSON events from `serve`).
+
+```sh
+bash runtime/android/acceptance/install-and-accept.sh aetherion-runtime-android-arm64.tar.gz --wait-for-resources 30
+```
+
 ## Process ownership
 
 The harness never stops, restarts or kills a process it did not start, and never frees memory by
