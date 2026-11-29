@@ -39,6 +39,7 @@ public final class CoreTests {
         run("origin allowlist parsing (port of gateway.parse_origin)", CoreTests::origins);
         run("gateway meets the aetherion-gateway/1 contract (tests/gateway_contract.py)", () -> gatewayContract(fakeServer, contract));
         run("gateway lifecycle: idle reload on request, memory refusal, crash recovery", () -> gatewayLifecycle(fakeServer));
+        run("gateway concurrency: cancel one request while another remains active (16 rounds)", CoreTests::gatewayConcurrentCancellation);
         System.out.println(passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);
     }
@@ -365,10 +366,8 @@ public final class CoreTests {
                 "--code-file", r.codeFile.getAbsolutePath(), "--owner-token", r.owner).inheritIO().start();
             check(p.waitFor(300, java.util.concurrent.TimeUnit.SECONDS), "contract finished");
             eq(0, p.exitValue(), "contract exit code");
-            // A cancelled stream is released when the gateway's next write hits the closed socket
-            // (~one upstream chunk later); wait for that, bounded, instead of racing it.
-            for (int i = 0; i < 100 && r.rt.inflight() != 0; i++) Thread.sleep(50);
-            eq(0, r.rt.inflight(), "no request left in flight (within 5 s of the contract ending)");
+            check(r.rt.awaitNoInflight(5000), "cancelled stream did not release within 5 s");
+            eq(0, r.rt.inflight(), "no request left in flight");
         }
     }
 
@@ -398,6 +397,123 @@ public final class CoreTests {
             rep = r.req("POST", "/v1/chat/completions", null, r.owner, chat);
             check(rep.startsWith("HTTP/1.1 200"), "serving after crash recovery");
             check(r.req("GET", "/v1/models", "https://aifreedomtrust.com", null, null).startsWith("HTTP/1.1 401"), "browser without token: 401");
+        }
+    }
+
+
+    // A controlled upstream makes cancellation overlap another request without using sleeps.
+    static void gatewayConcurrentCancellation() throws Exception {
+        for (int round = 0; round < 16; round++) {
+            java.util.concurrent.CountDownLatch continueStream = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch modelsEntered = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch continueModels = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicInteger active = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.Semaphore released = new java.util.concurrent.Semaphore(0);
+            java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+            HttpServer upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            upstream.setExecutor(workers);
+            upstream.createContext("/v1/chat/completions", exchange -> {
+                try {
+                    exchange.getRequestBody().readAllBytes();
+                    exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                    exchange.sendResponseHeaders(200, 0);
+                    OutputStream out = exchange.getResponseBody();
+                    out.write("data: first\n\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    if (!awaitLatch(continueStream)) return;
+                    // The reset client cannot consume these writes. The gateway must unwind.
+                    byte[] payload = new byte[65536];
+                    for (int i = 0; i < 32; i++) { out.write(payload); out.flush(); }
+                } finally {
+                    exchange.close();
+                }
+            });
+            upstream.createContext("/v1/models", exchange -> {
+                try {
+                    modelsEntered.countDown();
+                    if (!awaitLatch(continueModels)) return;
+                    byte[] body = "{\"data\":[]}".getBytes(StandardCharsets.US_ASCII);
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body);
+                } finally {
+                    exchange.close();
+                }
+            });
+            upstream.start();
+            Gateway.Runtime runtime = new Gateway.Runtime() {
+                public void detectCrash() {}
+                public boolean idle() { return false; }
+                public String acquire() { active.incrementAndGet(); return null; }
+                public void release() { active.decrementAndGet(); released.release(); }
+                public boolean healthy() { return true; }
+                public boolean accepted() { return true; }
+                public String edition() { return "test"; }
+                public int crashes() { return 0; }
+                public int upstreamPort() { return upstream.getAddress().getPort(); }
+                public String upstreamKey() { return "fixture"; }
+                public Double tokensPerSecond() { return 25.0; }
+            };
+            String owner = "concurrency-test-owner-token-0123456789";
+            Gateway gw = new Gateway(0, java.util.Collections.emptyList(), owner, runtime, null, 1024);
+            try {
+                gw.start();
+                try (java.net.Socket stream = gatewaySocket(gw.port(), owner, "POST", "/v1/chat/completions", "{\"stream\":true}");
+                     java.net.Socket models = gatewaySocket(gw.port(), owner, "GET", "/v1/models", null)) {
+                    java.io.BufferedReader lines = new java.io.BufferedReader(new java.io.InputStreamReader(stream.getInputStream(), StandardCharsets.US_ASCII));
+                    String line;
+                    do { line = lines.readLine(); } while (line != null && !line.equals("data: first"));
+                    eq("data: first", line, "first stream event");
+                    check(awaitLatch(modelsEntered), "other request entered upstream");
+                    eq(2, active.get(), "two acquired requests");
+                    stream.setSoLinger(true, 0); // deterministic TCP reset, not a timing assumption
+                    resetSocket(stream);
+                    continueStream.countDown();
+                    check(released.tryAcquire(10, java.util.concurrent.TimeUnit.SECONDS), "cancelled request released");
+                    eq(1, active.get(), "other request still acquired");
+                    continueModels.countDown();
+                    String response = new String(models.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+                    check(response.startsWith("HTTP/1.1 200") && response.contains("{\"data\":[]}"), "other request completed");
+                    check(released.tryAcquire(10, java.util.concurrent.TimeUnit.SECONDS), "second request released");
+                    eq(0, active.get(), "no leaked or double-released requests");
+                    eq(0, released.availablePermits(), "exactly two release calls");
+                }
+            } finally {
+                continueStream.countDown();
+                continueModels.countDown();
+                gw.stop();
+                upstream.stop(0);
+                workers.shutdownNow();
+            }
+        }
+    }
+
+    static void resetSocket(java.net.Socket socket) throws IOException { socket.close(); }
+
+    static boolean awaitLatch(java.util.concurrent.CountDownLatch latch) {
+        try {
+            return latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    static java.net.Socket gatewaySocket(int port, String owner, String method, String path, String body) throws IOException {
+        java.net.Socket socket = new java.net.Socket("127.0.0.1", port);
+        try {
+            socket.setSoTimeout(10_000);
+            byte[] payload = body == null ? new byte[0] : body.getBytes(StandardCharsets.US_ASCII);
+            String head = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                + "\r\nAuthorization: Bearer " + owner + "\r\n"
+                + (body == null ? "" : "Content-Type: application/json\r\nContent-Length: " + payload.length + "\r\n")
+                + "\r\n";
+            socket.getOutputStream().write(head.getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().write(payload);
+            socket.getOutputStream().flush();
+            return socket;
+        } catch (IOException e) {
+            socket.close();
+            throw e;
         }
     }
 
