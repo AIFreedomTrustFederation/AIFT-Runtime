@@ -1,0 +1,56 @@
+# Aetherion for Android (standalone app) — first slice
+
+An installable app that runs Aetherion on the phone without Termux, Ubuntu, terminal sessions or
+manual downloads. **Status: implemented, built by hosted CI, not yet installed or accepted on a
+physical device.** No production signature exists yet.
+
+## What this slice does
+
+| Area | Implementation |
+|---|---|
+| First run | Checks the device (ARM64, `/proc/meminfo` MemTotal/MemAvailable like the bootstrap engine, free storage, thermal status, battery), chooses a Community model from the bundled catalog, asks for that model's licence acceptance, then downloads it. |
+| Model choice and admission | `core/…/Admission.java` is a port of the bootstrap engine's policy and is tested against 196 vectors generated from the Python code (`core/src/test/generate_parity.py`; CI fails if they drift). The **2048 MiB Android available-memory floor**, context ≤ 512 and two threads are unchanged. On a busy phone the model is downloaded for later and not started. |
+| Verified acquisition | HTTPS only, resumable (`Range`), size-bounded, full SHA-256 check against the catalog, atomic rename. Corrupt or oversized downloads are discarded. A verified file is reused. |
+| Native runtime | The pinned llama.cpp `llama-server` (built by `runtime/bootstrap/build-llama-cpp.sh android-arm64`) is shipped as `lib/arm64-v8a/libllama_server.so` and executed from the app's native library directory, on 127.0.0.1:18080 with a random API key file. Model bytes are re-verified before every load. |
+| Lifecycle | States: Uninitialized, Discovering, Provisioning, Idle, Loading, Ready, Generating, Cancelling, Recovering, Degraded, Offline, Error. Memory is re-admitted at every start; nothing else is ever closed to make room. Severe thermal status refuses to load. 10 idle minutes unload the model; the next request reloads it automatically. |
+| Recovery | The supervisor only signals the process it started. A runtime crash restarts it (at most 3 times in 10 minutes, then Degraded until you act). A busy port is reported, never taken over. |
+| Your data | Everything stays in the app's private storage (`allowBackup=false`). "Export diagnostics" shares a JSON status summary; "Delete all Aetherion data" removes the model, keys, logs and settings. |
+
+Not in this slice (next milestones, in order): the browser-facing **gateway** (`aetherion-gateway/1`
+on 127.0.0.1:8796 with pairing, origin allowlist and revocation, so the Universal Desktop can use
+the app), persistent Fibonacci memory, streaming chat UI, in-app upgrades and rollback, F-Droid
+metadata. Until the gateway exists the app is usable only from its own screen.
+
+## Build and test
+
+```sh
+bash runtime/android/aetherion-app/run-core-tests.sh   # plain JVM, no SDK or network needed
+```
+
+APKs are built by `.github/workflows/aetherion-android-app.yml`: an **unsigned release APK**
+(artifact `aetherion-android-unsigned-apk`, the input of the owner-only signing workflow) and a
+**test-only debug APK** (`org.aift.aetherion.test`, signed with the runner's throwaway debug key).
+A local build needs the Android SDK (compileSdk 35) and the runtime binary copied to
+`src/main/jniLibs/arm64-v8a/libllama_server.so`; `preBuild` refuses to package an app without it.
+
+## Application ID `org.aift.aetherion` — compatibility check (2026-11-29)
+
+* **Syntax:** valid Android application ID (`core/…/AppId.java`, tested).
+* **Collisions:** no listing was found for it on F-Droid or Google Play (both pages returned
+  not-found client errors), and no other Federation code uses it as an Android package. The
+  Universal Desktop uses the same string as its *desktop app registry* ID, which is a separate
+  namespace and does not conflict.
+* **Domain:** reverse-domain IDs conventionally use a domain the publisher controls.
+  **`aift.org` is not a Federation domain** (it currently redirects to a domain-for-sale page), and
+  "AIFT" is also used by an unrelated company. This is not a technical blocker and F-Droid does not
+  require domain ownership, but it is a naming decision to make deliberately.
+* **Permanence:** Android's developer verification (enforced in some regions since 2026-09-30,
+  globally from 2027 on certified devices) registers a package name to a developer by proving
+  ownership **with the APK signed by the production key**. The application ID and the production
+  signing key therefore become permanent together at first registration.
+
+The ID is set in one place (`gradle.properties` → `aetherion.applicationId`). Test builds use
+`org.aift.aetherion.test` so they can never upgrade or be confused with a production install.
+**Owner decision before the first production-signed build:** keep `org.aift.aetherion` (optionally
+acquire `aift.org`), or switch to an ID under a Federation-controlled domain such as
+`com.aifreedomtrust.aetherion`.

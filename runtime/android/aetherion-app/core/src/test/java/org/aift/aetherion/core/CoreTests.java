@@ -1,0 +1,271 @@
+package org.aift.aetherion.core;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+/**
+ * Dependency-free tests for the Android app's platform-independent core (plain JVM, no JUnit).
+ * Usage: java CoreTests <catalog.json> <parity-vectors.json> <fake_llama_server.py>
+ */
+public final class CoreTests {
+    private static int passed, failed;
+
+    public static void main(String[] args) throws Exception {
+        String catalogJson = read(new File(args[0]));
+        String vectorsJson = read(new File(args[1]));
+        File fakeServer = new File(args[2]);
+        run("json strictness", CoreTests::json);
+        run("catalog parses the real bundled manifest", () -> catalog(catalogJson));
+        run("admission + choice parity with the Python engine", () -> parity(catalogJson, vectorsJson));
+        run("application id rules", CoreTests::appId);
+        run("runtime state transitions", CoreTests::states);
+        run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
+        run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
+        System.out.println(passed + " passed, " + failed + " failed");
+        System.exit(failed == 0 ? 0 : 1);
+    }
+
+    interface Body {
+        void run() throws Exception;
+    }
+
+    static void run(String name, Body b) {
+        try {
+            b.run();
+            passed++;
+            System.out.println("PASS " + name);
+        } catch (Throwable t) {
+            failed++;
+            System.out.println("FAIL " + name + ": " + t);
+            t.printStackTrace(System.out);
+        }
+    }
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    static void eq(Object want, Object got, String what) {
+        if (want == null ? got != null : !want.equals(got)) throw new AssertionError(what + ": want " + want + ", got " + got);
+    }
+
+    static void rejects(Body b, String what) {
+        try {
+            b.run();
+        } catch (Exception expected) {
+            return;
+        }
+        throw new AssertionError("expected rejection: " + what);
+    }
+
+    static void json() {
+        Map<String, Object> m = Json.object(Json.parse("{\"a\":[1,2.5,\"x\\u00e9\\n\"],\"b\":{\"c\":null,\"d\":true}}"));
+        eq(1L, Json.array(m.get("a")).get(0), "long");
+        eq(2.5, Json.array(m.get("a")).get(1), "double");
+        eq("xé\n", Json.array(m.get("a")).get(2), "escapes");
+        rejects(() -> Json.parse("{\"a\":1,\"a\":2}"), "duplicate key");
+        rejects(() -> Json.parse("{} x"), "trailing data");
+        rejects(() -> Json.parse("[01]"), "leading zero");
+        rejects(() -> Json.parse("{\"a\":\"\u0001\"}"), "control char");
+    }
+
+    static void catalog(String text) {
+        Catalog c = Catalog.parse(text);
+        Model q = c.byId("qwen2.5-0.5b-instruct-q4km");
+        check(q != null, "0.5B model present");
+        eq("74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db", q.sha256, "pinned digest");
+        eq(491400032L, q.size, "size");
+        check(q.communityEligible() && q.urls.get(0).startsWith("https://"), "eligible, https");
+        check(!c.byId("qwen2.5-3b-instruct-q4km-research").communityEligible(), "research model not Community");
+        eq("qwen2.5-0.5b-instruct-q4km", c.communityDefaults.get("lightweight"), "lightweight default");
+        rejects(() -> Catalog.parse(text.replace("\"https://huggingface.co/Qwen/Qwen2.5-0.5B", "\"http://huggingface.co/Qwen/Qwen2.5-0.5B")), "http URL");
+        rejects(() -> Catalog.parse(text.replace("aift.aetherion.release-manifest.v1", "other")), "schema");
+    }
+
+    static void parity(String catalogText, String vectorsText) {
+        Catalog c = Catalog.parse(catalogText);
+        List<Object> vectors = Json.array(Json.object(Json.parse(vectorsText)).get("vectors"));
+        check(vectors.size() > 100, "enough vectors");
+        int compared = 0;
+        for (Object o : vectors) {
+            Map<String, Object> v = Json.object(o);
+            boolean android = Boolean.TRUE.equals(v.get("android"));
+            Admission.Device d = new Admission.Device(android, "arm64", Json.lng(v, "total_mib"), Json.lng(v, "available_mib"), Json.lng(v, "disk_mib"));
+            String tag = (android ? "android" : "linux") + " total=" + d.totalMib + " avail=" + d.availableMib + " disk=" + d.freeDiskMib;
+            eq(Json.str(v, "profile"), Admission.profile(d.totalMib), tag + " profile");
+            Map<String, Object> models = Json.obj(v, "models");
+            for (Model m : c.models) {
+                Map<String, Object> want = Json.obj(models, m.id);
+                Admission.Launch l = Admission.launch(m, d);
+                eq(want.get("launch_allowed"), l.allowed, tag + " " + m.id + " launch_allowed");
+                eq(Json.str(want, "launch_reason"), l.reason, tag + " " + m.id + " launch_reason");
+                eq(Json.lng(want, "required_mib"), l.requiredMib, tag + " " + m.id + " required_mib");
+                eq(Json.lng(want, "context").intValue(), l.context, tag + " " + m.id + " context");
+                eq(Json.lng(want, "estimate_mib"), Admission.requiredMib(m, l.context, null), tag + " " + m.id + " estimate");
+                eq(want.get("admit"), Admission.admit(m, l.context, d, null) == null, tag + " " + m.id + " admit");
+                compared++;
+            }
+            Admission.Choice ch = Admission.choose(c, d);
+            eq(Json.str(v, "chosen"), ch.model == null ? null : ch.model.id, tag + " chosen");
+            eq(v.get("launch_admissible_now"), ch.launchAdmissibleNow, tag + " launch_admissible_now");
+        }
+        check(compared > 500, "model decisions compared: " + compared);
+        // The floor itself, stated directly: 2047 MiB available never launches on Android.
+        Model q = c.byId("qwen2.5-0.5b-instruct-q4km");
+        check(!Admission.launch(q, new Admission.Device(true, "arm64", 5628, 2047, 20000)).allowed, "2048 MiB floor");
+        check(Admission.launch(q, new Admission.Device(true, "arm64", 5628, 2048, 20000)).allowed, "floor is inclusive");
+    }
+
+    static void appId() {
+        check(AppId.problems(AppId.PROPOSED).isEmpty(), "proposed id valid: " + AppId.problems(AppId.PROPOSED));
+        for (String bad : new String[] {"aetherion", "org.1aift.x", "org.aift.class", "org..x", "org.ai-ft.x", "org.aïft.x"}) {
+            check(!AppId.problems(bad).isEmpty(), "should be invalid: " + bad);
+        }
+    }
+
+    static void states() {
+        check(!RuntimeState.IDLE.canMoveTo(RuntimeState.READY), "idle must load before ready");
+        check(RuntimeState.IDLE.canMoveTo(RuntimeState.LOADING), "idle -> loading");
+        check(RuntimeState.READY.canMoveTo(RuntimeState.RECOVERING), "ready -> recovering");
+        check(!RuntimeState.IDLE.servesInference() && !RuntimeState.DEGRADED.servesInference(), "idle/degraded do not serve");
+        check(RuntimeState.READY.servesInference(), "ready serves");
+        eq(12, RuntimeState.values().length, "twelve distinct states");
+    }
+
+    // --- provisioning -------------------------------------------------------------------------
+    static String hex(byte[] b) throws Exception {
+        StringBuilder s = new StringBuilder();
+        for (byte x : MessageDigest.getInstance("SHA-256").digest(b)) s.append(String.format("%02x", x));
+        return s.toString();
+    }
+
+    static Model fixtureModel(byte[] data, String sha) {
+        String json = "{\"id\":\"fixture\",\"sha256\":\"" + sha + "\",\"size\":" + data.length + ",\"profile\":\"lightweight\","
+            + "\"context_default\":2048,\"min_hardware\":{\"ram_mib\":0,\"disk_mib\":1,\"arch\":[\"arm64\"]},"
+            + "\"urls\":[\"https://example.invalid/m.gguf\"],\"record\":{\"edition\":\"community\",\"release_eligible\":true}}";
+        return new Model(Json.object(Json.parse(json)));
+    }
+
+    static void provisioning() throws Exception {
+        byte[] data = new byte[300_000];
+        new Random(7).nextBytes(data);
+        String sha = hex(data);
+        final int[] mode = {0}; // 0 normal (supports Range), 1 corrupt, 2 oversize, 3 drop after 100 KB
+        HttpServer srv = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
+        srv.createContext("/m.gguf", ex -> {
+            byte[] body = data;
+            if (mode[0] == 1) { body = data.clone(); body[1000] ^= 1; }
+            if (mode[0] == 2) body = Arrays.copyOf(data, data.length + 10);
+            int from = 0;
+            String range = ex.getRequestHeaders().getFirst("Range");
+            if (range != null && mode[0] == 0) from = Integer.parseInt(range.replaceAll("bytes=(\\d+)-", "$1"));
+            int len = mode[0] == 3 ? 100_000 : body.length - from;
+            ex.sendResponseHeaders(from > 0 ? 206 : 200, len);
+            try (OutputStream o = ex.getResponseBody()) {
+                o.write(body, from, len);
+            }
+        });
+        srv.start();
+        String url = "http://127.0.0.1:" + srv.getAddress().getPort() + "/m.gguf";
+        File dir = Files.createTempDirectory("prov").toFile();
+        try {
+            Model m = fixtureModel(data, sha);
+            Provisioner p = new Provisioner(true);
+            check(!new Provisioner().provision(m, url, dir, null, null).ok, "plain http refused outside tests");
+
+            mode[0] = 3; // interrupted transfer leaves a resumable partial file
+            Provisioner.Result r = p.provision(m, url, dir, null, null);
+            check(!r.ok && new File(dir, sha + ".gguf.part").length() == 100_000, "partial kept: " + r.reason);
+            mode[0] = 0;
+            r = p.provision(m, url, dir, null, null);
+            check(r.ok && !r.reused && r.downloadedBytes == data.length - 100_000, "resumed: " + r.reason + " " + r.downloadedBytes);
+            eq(sha, Provisioner.sha256(r.file), "verified bytes");
+            r = p.provision(m, url, dir, null, null);
+            check(r.ok && r.reused && r.downloadedBytes == 0, "reused without download");
+
+            File dir2 = Files.createTempDirectory("prov2").toFile();
+            mode[0] = 1;
+            r = p.provision(m, url, dir2, null, null);
+            check(!r.ok && r.reason.contains("SHA-256 mismatch") && dir2.listFiles().length == 0, "corrupt discarded: " + r.reason);
+            mode[0] = 2;
+            r = p.provision(m, url, dir2, null, null);
+            check(!r.ok && r.reason.contains("more than"), "oversize refused: " + r.reason);
+            check(!new File(dir2, sha + ".gguf").exists(), "nothing unverified in place");
+        } finally {
+            srv.stop(0);
+        }
+    }
+
+    // --- supervisor ---------------------------------------------------------------------------
+    static int freePort() throws IOException {
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            return s.getLocalPort();
+        }
+    }
+
+    static void supervisor(File fake) throws Exception {
+        File dir = Files.createTempDirectory("sup").toFile();
+        File model = new File(dir, "m.gguf");
+        Files.write(model.toPath(), new byte[] {1, 2, 3});
+        int port = freePort();
+        List<String> launcher = new ArrayList<>(Arrays.asList("python3", fake.getAbsolutePath()));
+        Supervisor s = new Supervisor(new Supervisor.Config(launcher, model, port, new File(dir, "run/key"), 512, 2,
+            new File(dir, "logs/llama.log")));
+        check(s.command().containsAll(Arrays.asList("--host", "127.0.0.1", "--ctx-size", "512", "--threads", "2", "--api-key-file")), "argv");
+        try {
+            check(s.start(20_000), "started: " + s.reason());
+            eq(RuntimeState.READY, s.state(), "ready");
+            Supervisor.SelfTest t = s.selfTest(10_000);
+            check(t.passed && t.tokensPerSecond != null && t.tokensPerSecond == 25.0, "self-test " + t.error);
+            String key = new String(Files.readAllBytes(new File(dir, "run/key").toPath()), StandardCharsets.UTF_8);
+            check(key.matches("[0-9a-f]{64}"), "random key");
+            check(Loopback.call(port, "GET", "/v1/models", null, null, 3000).status == 401, "runtime requires the key");
+
+            for (int crash = 1; crash <= Supervisor.MAX_RESTARTS; crash++) {
+                kill(s.ownedPid());
+                check(s.checkCrash(20_000), "crash " + crash + " detected");
+                eq(RuntimeState.READY, s.state(), "recovered after crash " + crash + ": " + s.reason());
+            }
+            kill(s.ownedPid());
+            check(s.checkCrash(20_000), "fourth crash detected");
+            eq(RuntimeState.DEGRADED, s.state(), "restart budget exhausted");
+            check(s.reason().contains("paused"), s.reason());
+            eq(Supervisor.MAX_RESTARTS + 1, s.crashes(), "crash count");
+        } finally {
+            s.unload("test end");
+        }
+        eq(RuntimeState.IDLE, s.state(), "unloaded");
+        check(Loopback.portFree(port), "port released");
+
+        try (ServerSocket squatter = new ServerSocket(port, 1, InetAddress.getByName("127.0.0.1"))) {
+            Supervisor s2 = new Supervisor(new Supervisor.Config(launcher, model, port, new File(dir, "run/key"), 512, 2,
+                new File(dir, "logs/llama.log")));
+            check(!s2.start(5_000), "busy port refused");
+            eq(RuntimeState.DEGRADED, s2.state(), "degraded on busy port");
+            check(!squatter.isClosed(), "the other listener was not touched");
+        }
+    }
+
+    static void kill(long pid) throws Exception {
+        check(pid > 0, "owned pid known");
+        ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+        for (int i = 0; i < 50 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false); i++) Thread.sleep(100);
+    }
+
+    static String read(File f) throws IOException {
+        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    }
+}

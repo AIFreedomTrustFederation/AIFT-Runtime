@@ -1,0 +1,192 @@
+name: Aetherion Android app
+
+# Builds the standalone Aetherion Android app (runtime/android/aetherion-app):
+#  * core: plain-JVM tests of admission, choice parity with the Python engine, verified provisioning
+#    and runtime supervision; parity vectors must match the current Python policy.
+#  * apk: the pinned llama.cpp llama-server for android-arm64 packaged into
+#      - an UNSIGNED release APK (artifact "aetherion-android-unsigned-apk", the input of the
+#        disabled-by-default owner signing workflow), and
+#      - a TEST-ONLY debug APK (application ID suffix ".test") signed with the runner's throwaway,
+#        auto-generated Android debug key. It is never a production signature.
+# Nothing is published or released. Hosted CI is not physical Android acceptance.
+
+on:
+  pull_request:
+    paths:
+      - "runtime/android/aetherion-app/**"
+      - "runtime/android/signing/**"
+      - "runtime/bootstrap/manifests/**"
+      - "runtime/bootstrap/aetherion_bootstrap/manifest.py"
+      - "runtime/bootstrap/aetherion_bootstrap/resources.py"
+      - "runtime/bootstrap/aetherion_bootstrap/hardware.py"
+      - "runtime/bootstrap/build-llama-cpp.sh"
+      - "runtime/bootstrap/llama-cpp.lock.json"
+      - "tests/fixtures/**"
+      - ".github/workflows/aetherion-android-app.yml"
+  push:
+    branches: [main]
+    paths:
+      - "runtime/android/aetherion-app/**"
+      - "runtime/bootstrap/manifests/**"
+      - "runtime/bootstrap/build-llama-cpp.sh"
+      - "runtime/bootstrap/llama-cpp.lock.json"
+      - ".github/workflows/aetherion-android-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aetherion-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: core tests + Python parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Parity vectors match the current Python policy
+        run: |
+          python3 -B runtime/android/aetherion-app/core/src/test/generate_parity.py
+          git diff --exit-code -- runtime/android/aetherion-app/core/src/test/resources/parity-vectors.json
+      - name: Core tests (plain JVM)
+        run: bash runtime/android/aetherion-app/run-core-tests.sh
+
+  apk:
+    name: build APKs (unsigned release + test-signed debug)
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      GRADLE_VERSION: "8.14.3"
+      APP: runtime/android/aetherion-app
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build cmake
+
+      - name: Fetch pinned llama.cpp source
+        run: |
+          tag=$(python3 -c 'import json;print(json.load(open("runtime/bootstrap/llama-cpp.lock.json"))["tag"])')
+          want=$(python3 -c 'import json;print(json.load(open("runtime/bootstrap/llama-cpp.lock.json"))["commit"])')
+          git clone --quiet --depth 1 --branch "$tag" https://github.com/ggml-org/llama.cpp "$RUNNER_TEMP/llama.cpp"
+          got=$(git -C "$RUNNER_TEMP/llama.cpp" rev-parse HEAD)
+          test "$got" = "$want" || { echo "llama.cpp $tag resolved to $got, expected $want" >&2; exit 1; }
+
+      - name: Build llama-server (android-arm64) and stage it in the app
+        run: |
+          set -euo pipefail
+          bash runtime/bootstrap/build-llama-cpp.sh android-arm64 "$RUNNER_TEMP/llama.cpp" "$RUNNER_TEMP/out"
+          rt="$RUNNER_TEMP/out/aetherion-runtime-android-arm64"
+          file "$rt/bin/llama-server" | tee /dev/stderr | grep -q "ARM aarch64"
+          mkdir -p "$APP/src/main/jniLibs/arm64-v8a" "$APP/src/main/assets"
+          cp "$rt/bin/llama-server" "$APP/src/main/jniLibs/arm64-v8a/libllama_server.so"
+          cp "$rt/LICENSE.llama.cpp" "$rt/THIRD-PARTY-NOTICES.txt" "$APP/src/main/assets/"
+
+      - name: Fetch Gradle and verify its published SHA-256
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          curl -fsSLo gradle.zip.sha256 "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip.sha256"
+          want="$(tr -d ' \n' < gradle.zip.sha256)"
+          [[ "$want" =~ ^[0-9a-f]{64}$ ]]
+          echo "${want}  gradle.zip" | sha256sum -c -
+          unzip -q gradle.zip
+          echo "GRADLE=$RUNNER_TEMP/gradle-${GRADLE_VERSION}/bin/gradle" >> "$GITHUB_ENV"
+          echo "GRADLE_SHA256=$want" >> "$GITHUB_ENV"
+
+      - name: Assemble
+        run: |
+          set -euo pipefail
+          cd "$APP"
+          "$GRADLE" --no-daemon --stacktrace assembleDebug assembleRelease
+
+      - name: Verify the APKs
+        run: |
+          set -euo pipefail
+          bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          rel="$(find "$APP/build/outputs/apk/release" -name '*-release-unsigned.apk' | head -1)"
+          dbg="$(find "$APP/build/outputs/apk/debug" -name '*-debug.apk' | head -1)"
+          test -f "$rel" && test -f "$dbg"
+          badge() { "$bt/aapt2" dump badging "$1"; }
+          badge "$rel" | grep -q "^package: name='org.aift.aetherion' "
+          badge "$dbg" | grep -q "^package: name='org.aift.aetherion.test' "
+          badge "$rel" | grep -q "^minSdkVersion:'28'"
+          badge "$rel" | grep -q "^targetSdkVersion:'35'"
+          # Release is unsigned (signed offline by the owner); 16 KiB alignment for Android 15+.
+          if "$bt/apksigner" verify "$rel" >/dev/null 2>&1; then echo "release APK unexpectedly signed" >&2; exit 1; fi
+          "$bt/zipalign" -c -P 16 -v 4 "$rel" >/dev/null
+          # The packaged runtime and catalog are byte-identical to what was built / tracked.
+          for apk in "$rel" "$dbg"; do
+            unzip -p "$apk" lib/arm64-v8a/libllama_server.so | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/so.sha"
+            sha256sum "$APP/src/main/jniLibs/arm64-v8a/libllama_server.so" | cut -d' ' -f1 | diff - "$RUNNER_TEMP/so.sha"
+            unzip -p "$apk" assets/aetherion-models.v1.json | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/cat.sha"
+            sha256sum runtime/bootstrap/manifests/aetherion-models.v1.json | cut -d' ' -f1 | diff - "$RUNNER_TEMP/cat.sha"
+          done
+          # Test-only signature: the runner's throwaway debug certificate, verified by fingerprint.
+          certs="$("$bt/apksigner" verify --print-certs "$dbg")"
+          printf '%s\n' "$certs" | grep -Eq "^Signer #1 certificate DN: .*CN=Android Debug"
+          fp="$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          ANDROID_HOME="$ANDROID_HOME" runtime/android/signing/verify-apk.sh "$dbg" "$fp"
+          mkdir -p "$RUNNER_TEMP/apk"
+          cp "$rel" "$RUNNER_TEMP/apk/aetherion-android-release-unsigned.apk"
+          cp "$dbg" "$RUNNER_TEMP/apk/aetherion-android-test-signed.apk"
+          python3 - "$RUNNER_TEMP/apk" "$fp" <<'PY'
+          import hashlib, json, os, sys
+          d, fp = sys.argv[1], sys.argv[2]
+          sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+          app = os.environ["APP"]
+          ev = {"schema": "aift.aetherion.android-build-evidence.v1", "commit": os.environ["GITHUB_SHA"],
+                "run": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+                "release_unsigned_apk_sha256": sha(f"{d}/aetherion-android-release-unsigned.apk"),
+                "test_signed_apk_sha256": sha(f"{d}/aetherion-android-test-signed.apk"),
+                "test_signing_cert_sha256": fp, "test_signing": "runner-generated Android debug key (throwaway, test only)",
+                "llama_server_sha256": sha(f"{app}/src/main/jniLibs/arm64-v8a/libllama_server.so"),
+                "catalog_sha256": sha("runtime/bootstrap/manifests/aetherion-models.v1.json"),
+                "gradle_sha256": os.environ["GRADLE_SHA256"],
+                "application_id": "org.aift.aetherion", "test_application_id": "org.aift.aetherion.test",
+                "physical_acceptance": False, "note": "hosted CI build; not installed or run on a device"}
+          json.dump(ev, open(f"{d}/build-evidence.json", "w"), indent=2)
+          print(json.dumps(ev, indent=2))
+          PY
+          { echo "### Aetherion Android build"; echo '```json'; cat "$RUNNER_TEMP/apk/build-evidence.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned release APK (input of the owner signing workflow)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-android-unsigned-apk
+          path: |
+            ${{ runner.temp }}/apk/aetherion-android-release-unsigned.apk
+            ${{ runner.temp }}/apk/build-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test-signed debug APK (not for distribution)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-android-test-signed-apk
+          path: |
+            ${{ runner.temp }}/apk/aetherion-android-test-signed.apk
+            ${{ runner.temp }}/apk/build-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            ${{ runner.temp }}/apk/aetherion-android-release-unsigned.apk
+            ${{ runner.temp }}/apk/aetherion-android-test-signed.apk
