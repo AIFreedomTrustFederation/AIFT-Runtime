@@ -1,0 +1,6 @@
+{
+  "repository": "https://github.com/ggml-org/llama.cpp",
+  "tag": "b12843",
+  "commit": "918fe468dbaae80bcdaf975c1b368023f2578ead",
+  "license": "MIT"
+}

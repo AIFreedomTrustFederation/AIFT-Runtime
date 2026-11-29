@@ -1,0 +1,165 @@
+name: Aetherion runtime build
+
+# Builds a CPU-only, loopback-only llama-server for each Aetherion runtime target,
+# runs the bootstrap engine end to end on linux-x64 with a tiny Apache-2.0 model,
+# and records GitHub artifact attestations (SLSA build provenance).
+# Publishing is manual (workflow_dispatch) and DRAFT-ONLY. No model weights are
+# ever uploaded by this workflow.
+
+on:
+  pull_request:
+    paths:
+      - "runtime/bootstrap/**"
+      - "tests/test_aetherion_bootstrap.py"
+      - ".github/workflows/aetherion-runtime-build.yml"
+  push:
+    branches: [main]
+    paths:
+      - "runtime/bootstrap/**"
+      - ".github/workflows/aetherion-runtime-build.yml"
+  workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Create a DRAFT pre-release with the runtime archives and manifest (never public until a human publishes it)"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Draft release tag, e.g. aetherion-runtime-v0.1.0"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aetherion-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: android-arm64
+            runner: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build cmake
+
+      - name: Fetch pinned llama.cpp source
+        run: |
+          tag=$(python3 -c 'import json;print(json.load(open("runtime/bootstrap/llama-cpp.lock.json"))["tag"])')
+          want=$(python3 -c 'import json;print(json.load(open("runtime/bootstrap/llama-cpp.lock.json"))["commit"])')
+          git clone --quiet --depth 1 --branch "$tag" https://github.com/ggml-org/llama.cpp "$RUNNER_TEMP/llama.cpp"
+          got=$(git -C "$RUNNER_TEMP/llama.cpp" rev-parse HEAD)
+          test "$got" = "$want" || { echo "llama.cpp $tag resolved to $got, expected $want" >&2; exit 1; }
+
+      - name: Build llama-server
+        # android-arm64 uses the runner's preinstalled NDK via ANDROID_NDK_LATEST_HOME.
+        run: bash runtime/bootstrap/build-llama-cpp.sh "${{ matrix.target }}" "$RUNNER_TEMP/llama.cpp" "$RUNNER_TEMP/out"
+
+      - name: Smoke-test binary (native targets)
+        if: matrix.target != 'android-arm64'
+        run: |
+          "$RUNNER_TEMP/out/aetherion-runtime-${{ matrix.target }}/bin/llama-server" --version
+          file "$RUNNER_TEMP/out/aetherion-runtime-${{ matrix.target }}/bin/llama-server"
+
+      - name: Inspect cross-compiled binary (android-arm64, not executed)
+        if: matrix.target == 'android-arm64'
+        run: file "$RUNNER_TEMP/out/aetherion-runtime-android-arm64/bin/llama-server" | tee /dev/stderr | grep -q "ARM aarch64"
+
+      - name: Bootstrap end to end with a tiny Apache-2.0 model (linux-x64)
+        if: matrix.target == 'linux-x64'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"; e2e="$RUNNER_TEMP/e2e"; mkdir -p "$e2e"
+          python3 - "$out" "$e2e/manifest.json" <<'PY'
+          import json, os, sys
+          out, dest = sys.argv[1], sys.argv[2]
+          rt = os.path.join(out, "aetherion-runtime-linux-x64.tar.gz")
+          sha = open(rt + ".sha256").read().split()[0]
+          json.dump({"schema": "aift.aetherion.release-manifest.v1", "version": "ci", "channel": "test",
+            "runtimes": [{"target": "linux-x64", "format": "tar.gz",
+              "entrypoint": "aetherion-runtime-linux-x64/bin/llama-server", "urls": ["file://" + rt],
+              "sha256": sha, "size": os.path.getsize(rt), "license": {"id": "MIT", "redistribution": "allowed"}}],
+            "models": [{"id": "qwen2.5-0.5b-instruct-q4km", "name": "Qwen2.5 0.5B Instruct (CI fixture)",
+              "base_model": "Qwen/Qwen2.5-0.5B-Instruct", "format": "gguf", "quantization": "Q4_K_M",
+              "profile": "lightweight", "min_hardware": {"ram_mib": 1024, "disk_mib": 600},
+              "urls": ["https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf"],
+              "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db", "size": 491400032,
+              "license": {"id": "Apache-2.0", "redistribution": "allowed"}}]}, open(dest, "w"))
+          PY
+          export AETHERION_HOME="$e2e/home"
+          B=runtime/bootstrap/aetherion-bootstrap
+          $B detect
+          $B install --manifest "$e2e/manifest.json" --allow-file-urls --verify | tee "$e2e/install.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d["verify"]["self_test"]; assert d["verify"]["ready"] and t["passed"], d; print("real inference:", t)' "$e2e/install.json"
+          if ss -ltn | grep -qE ':18080\b'; then echo "llama-server still listening after verify" >&2; exit 1; fi
+
+      - name: Upload runtime archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-runtime-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/out/aetherion-runtime-${{ matrix.target }}.tar.gz
+            ${{ runner.temp }}/out/aetherion-runtime-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: ${{ runner.temp }}/out/aetherion-runtime-${{ matrix.target }}.tar.gz
+
+  draft-release:
+    name: draft release (manual only)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_draft && inputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download runtime archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: aetherion-runtime-*
+          path: dist
+          merge-multiple: true
+      - name: Write release manifest
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 runtime/bootstrap/make-runtime-manifest.py --version "$TAG" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG" \
+            --out dist/aetherion-release-manifest.json dist/*.tar.gz
+      - name: Create DRAFT pre-release (never published automatically)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --target "$GITHUB_SHA" \
+            --title "Aetherion runtime $TAG (draft)" \
+            --notes "CPU-only llama-server runtimes built from pinned llama.cpp. Verify each archive with gh attestation verify <file> --repo $GITHUB_REPOSITORY. Contains no model weights." \
+            dist/*.tar.gz dist/*.sha256 dist/aetherion-release-manifest.json
