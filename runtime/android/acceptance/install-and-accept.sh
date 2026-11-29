@@ -78,8 +78,10 @@ if ((rc != 0)); then
   exit 5
 fi
 
+# AETHERION_GH: path to gh, or empty to run without attestation (tests); default: gh on PATH.
+gh_bin="${AETHERION_GH-$(command -v gh || true)}"
 attest=()
-command -v gh >/dev/null 2>&1 && attest=(--attest)
+[[ -n "$gh_bin" && -x "$gh_bin" ]] && attest=(--attest)
 rc=0
 AETHERION_HOME="$home" bash "$here/aetherion-android-acceptance.sh" --archive "$archive" "${attest[@]}" \
   --out "$out" "${harness[@]}" || rc=$?
@@ -87,5 +89,5 @@ AETHERION_HOME="$home" bash "$here/aetherion-android-acceptance.sh" --archive "$
 (cd "$out" && sha256sum record.json record.md install.json detect.json > SHA256SUMS)
 tar -czf "$out.evidence.tar.gz" -C "$(dirname "$out")" "$(basename "$out")"
 echo "evidence: $out.evidence.tar.gz (sha256 $(sha256sum "$out.evidence.tar.gz" | cut -d' ' -f1))"
-[[ ${#attest[@]} -eq 0 ]] && echo "note: gh is not installed, so the build attestation was not verified (verdict at best INCOMPLETE on a phone)." >&2
+[[ ${#attest[@]} -eq 0 ]] && echo "note: gh is not available, so the build attestation was not verified (verdict at best INCOMPLETE on a phone)." >&2
 exit "$rc"

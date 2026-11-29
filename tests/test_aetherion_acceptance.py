@@ -343,8 +343,8 @@ class InstallAndAcceptScriptTests(unittest.TestCase):
     def run_script(self, *extra):
         env = dict(os.environ, AETHERION_HOME=str(self.home), AETHERION_CATALOG=str(self.catalog))
         env.pop("GH_TOKEN", None)
-        env["PATH"] = ":".join(p for p in env["PATH"].split(":") if not (Path(p) / "gh").exists())
-        return subprocess.run(["bash", str(ROOT / "runtime/android/acceptance/install-and-accept.sh"), str(self.archive),
+        env["AETHERION_GH"] = ""  # hermetic: no attestation lookup; PATH stays intact (gh may share /usr/bin with bash)
+        return subprocess.run([shutil.which("bash") or "/bin/bash", str(ROOT / "runtime/android/acceptance/install-and-accept.sh"), str(self.archive),
                                "--gateway-port", str(free_port()), "--upstream-port", str(free_port()),
                                "--idle-seconds", "4", *extra],
                               env=env, capture_output=True, text=True, timeout=600)
