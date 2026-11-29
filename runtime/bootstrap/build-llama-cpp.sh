@@ -55,9 +55,15 @@ case "$target" in
       "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake"
       -DANDROID_ABI=arm64-v8a
       -DANDROID_PLATFORM=android-28
+      # Android 15+ devices may use 16 KiB pages: align every ELF LOAD segment to 16 KiB.
+      # NDK r27+ honours ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES; older NDKs pass -z max-page-size=4096
+      # themselves, so the explicit flag is also given through LDFLAGS, which CMake appends after
+      # the toolchain's own linker flags (a later -z max-page-size wins).
+      -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
       -DGGML_OPENMP=OFF
       -DGGML_LLAMAFILE=OFF
     )
+    export LDFLAGS="${LDFLAGS:+$LDFLAGS }-Wl,-z,max-page-size=16384"
     ;;
   *)
     echo "Unknown target: $target" >&2
@@ -71,14 +77,21 @@ cmake --build "$build" --target llama-server -j "$jobs"
 rm -rf "$stage"
 mkdir -p "$stage/bin"
 cp "$build/bin/llama-server" "$stage/bin/llama-server"
+elf_check=""
+if [[ "$target" == android-arm64 ]]; then
+  # Gate: refuse to package an Android runtime that Android cannot run (unchanged checker).
+  elf_check="$(python3 "$here/../android/aetherion-app/check-native-elf.py" "$stage/bin/llama-server")"
+  load_align="$(readelf -lW "$stage/bin/llama-server" | awk '$1=="LOAD"{print $NF}' | sort -u | tr '\n' ' ')"
+  echo "android-arm64 llama-server: NEEDED [$elf_check], LOAD alignment $load_align"
+fi
 cp "$src/LICENSE" "$stage/LICENSE.llama.cpp"
 python3 "$here/third-party-notices.py" "$src" "$stage/THIRD-PARTY-NOTICES.txt"
 
 src_commit="$(git -C "$src" rev-parse HEAD 2>/dev/null || echo unknown)"
 src_tag="$(git -C "$src" describe --tags --exact-match 2>/dev/null || echo "")"
-python3 - "$stage/BUILD-INFO.json" "$target" "$src_commit" "$src_tag" <<'PY'
+python3 - "$stage/BUILD-INFO.json" "$target" "$src_commit" "$src_tag" "${load_align:-}" "${LDFLAGS:-}" <<'PY'
 import json, platform, sys, datetime
-path, target, commit, tag = sys.argv[1:5]
+path, target, commit, tag, align, ldflags = sys.argv[1:7]
 json.dump({
     "schema": "aift.aetherion.runtime-build.v1",
     "target": target,
@@ -89,6 +102,8 @@ json.dump({
     "upstream_license": "MIT",
     "backend": "cpu",
     "build_host": platform.machine(),
+    "linker_flags": ldflags or None,
+    "elf_load_alignment": align.split() or None,
     "built_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
 }, open(path, "w"), indent=2)
 PY

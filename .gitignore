@@ -41,3 +41,7 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Python bytecode (the launchers do not write it; this only keeps stray caches out of git status)
+__pycache__/
+*.py[cod]
