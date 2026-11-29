@@ -139,7 +139,7 @@ jobs:
           badge() { "$bt/aapt2" dump badging "$1"; }
           app_id="$(sed -n 's/^aetherion.applicationId=//p' "$APP/gradle.properties")"
           [[ "$app_id" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]]
-          echo "APP_ID=$app_id" >> "$GITHUB_ENV"
+          export APP_ID="$app_id" # consumed by the evidence writer in this same step
           badge "$rel" | grep -q "^package: name='$app_id' "
           badge "$dbg" | grep -q "^package: name='$app_id.test' "
           badge "$rel" | grep -q "^minSdkVersion:'28'"
