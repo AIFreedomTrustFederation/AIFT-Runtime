@@ -19,7 +19,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, download, hardware, install, manifest, records, resources, service, units
+from . import __version__, calibration, download, hardware, install, manifest, records, resources, service, units
 
 DEFAULT_UPSTREAM_PORT = 18080   # llama-server, loopback, API-key protected, no browser CORS
 DEFAULT_GATEWAY_PORT = 8796     # browser-facing gateway, loopback, origin allowlist + token
@@ -161,7 +161,8 @@ def cmd_install(args) -> int:
     result["rollback_available"] = bool(state.get("previous"))
     if args.verify:
         _record_tps(layout, test, slot, ready.get("peak_rss_mib"),
-                    ready.get("launch_admission", {}).get("context"))
+                    ready.get("launch_admission", {}).get("context"),
+                    ready.get("launch_admission", {}).get("available_mib"), "install-verify")
     _print(result)
     return 0
 
@@ -231,12 +232,13 @@ def cmd_start(args) -> int:
     if res.get("ready") and not args.skip_selftest:
         res["self_test"] = service.self_test(args.upstream_port, layout.upstream_key.read_text().strip())
         _record_tps(layout, res["self_test"], cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None,
-                    res.get("launch_admission", {}).get("context"))
+                    res.get("launch_admission", {}).get("context"),
+                    res.get("launch_admission", {}).get("available_mib"), "start")
     _print(res)
     return 0 if res.get("ready") else 5
 
 
-def _record_tps(layout, test, slot=None, peak_rss=None, actual_context=None):
+def _record_tps(layout, test, slot=None, peak_rss=None, actual_context=None, available_before=None, source="start"):
     if test.get("passed") and test.get("predicted_per_second"):
         state = install.read_state(layout)
         state["measured"] = {"predicted_per_second": test["predicted_per_second"]}
@@ -252,7 +254,18 @@ def _record_tps(layout, test, slot=None, peak_rss=None, actual_context=None):
             state["last_memory_sample"] = {"model_sha256": digest, "peak_rss_mib": peak_rss,
                                            "actual_context": actual_context, "overhead_mib": sample,
                                            "kind": "process_high_water_rss_not_total_device_memory"}
+            calibration.record(state, model_sha256=digest, ctx=actual_context, peak_hwm_mib=peak_rss,
+                               available_before_mib=available_before, source=source)
         install.write_state(layout, state)
+
+
+def cmd_calibration(args) -> int:
+    """Shadow-mode calibration report for the installed model (advisory; changes nothing)."""
+    layout = _layout(args)
+    cur = _current(layout)
+    state = install.read_state(layout)
+    _print(calibration.shadow_decision(cur, hardware.detect(layout.home), state))
+    return 0
 
 
 def cmd_selftest(args) -> int:
@@ -321,7 +334,8 @@ class _ManagedRuntime:
             return res
         test = service.self_test(self.args.upstream_port, self.layout.upstream_key.read_text().strip())
         _record_tps(self.layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None,
-                    res.get("launch_admission", {}).get("context"))
+                    res.get("launch_admission", {}).get("context"),
+                    res.get("launch_admission", {}).get("available_mib"), "reload")
         if not test.get("passed"):
             service.stop(self.layout.run / "llama-server.pid")
             return {"ready": False, "reason": "self-test failed after reload"}
@@ -369,7 +383,8 @@ def cmd_serve(args) -> int:
     key = layout.upstream_key.read_text().strip()
     test = service.self_test(args.upstream_port, key) if not args.skip_selftest else {}
     _record_tps(layout, test, cur, resources.peak_rss_mib(res["pid"]) if res.get("pid") else None,
-                res.get("launch_admission", {}).get("context"))
+                res.get("launch_admission", {}).get("context"),
+                res.get("launch_admission", {}).get("available_mib"), "serve")
     gw = GatewayState(port=args.gateway_port, upstream_port=args.upstream_port, upstream_key=key,
                       owner_token=install.write_secret(layout.gateway_token),
                       allowed_origins=_origins(args, layout),
@@ -490,6 +505,8 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--no-default-origins", action="store_true",
                        help="do not allow the production origins (development only)")
         s.set_defaults(func=func)
+    cal = sub.add_parser("calibration", help="EXPERIMENTAL shadow-mode memory calibration report (changes nothing)")
+    cal.set_defaults(func=cmd_calibration)
     ac = sub.add_parser("acceptance", help="device acceptance run of the installed slot; writes an evidence record")
     ac.add_argument("--gateway-port", type=int, default=DEFAULT_GATEWAY_PORT)
     ac.add_argument("--upstream-port", type=int, default=DEFAULT_UPSTREAM_PORT)

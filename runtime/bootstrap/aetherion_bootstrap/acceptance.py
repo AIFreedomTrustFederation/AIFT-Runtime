@@ -505,6 +505,7 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
             gateway.stop()
         if sampler is not None:
             record["resources"] = sampler.finish()
+            _calibration_sample(layout, record)
         record["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         record["verdict"] = run.verdict(dev["physical"])
         record["manual_pending"] = [c["id"] for c in run.checks if c["status"] == "manual"]
@@ -594,6 +595,8 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
     record["admission"] = {"launch_admission": admission, "resource_estimate": est, "memory": hw.get("memory"),
                            "waited": {"minutes_allowed": wait_min, "seconds": att.get("waited_seconds", 0),
                                       "checks": waits}}
+    from . import calibration
+    record["admission"]["calibration_shadow"] = calibration.shadow_decision(cur, hw, state)
     if not ok:
         why = reason
         run.add("admission", "Resource admission (Android floor 2048 MiB available)", "blocked",
@@ -771,6 +774,24 @@ def _lifecycle(args, run, record, layout, cur, hw, admission, gw, pid_file, exis
     run.add("desktop", "Universal Desktop on this device reaches the gateway", "manual",
             "operator step: start `serve`, open https://aifreedomtrust.com/os/ in this device's browser, allow "
             "loopback, pair with the code shown in the terminal, send one message, then Disconnect & revoke")
+
+
+def _calibration_sample(layout, record) -> None:
+    """Store this run's measured runtime peak as a controlled calibration sample (shadow mode only)."""
+    from . import calibration
+    peak = (record.get("resources") or {}).get("peak_upstream_hwm_mib")
+    slot = record.get("slot") or {}
+    adm = (record.get("admission") or {}).get("launch_admission") or {}
+    by_id = {c["id"]: c["status"] for c in record["checks"]}
+    if type(peak) is not int or by_id.get("inference") != "pass":
+        return  # only a run that really generated counts as a measurement
+    state = install.read_state(layout)
+    sample = calibration.record(state, model_sha256=slot.get("model_sha256"), ctx=adm.get("context"), peak_hwm_mib=peak,
+                                available_before_mib=adm.get("available_mib"),
+                                source="acceptance-physical" if record.get("physical") else "acceptance-non-physical")
+    if sample:
+        install.write_state(layout, state)
+        record["calibration_sample"] = sample
 
 
 # --- record output ------------------------------------------------------------------------------
