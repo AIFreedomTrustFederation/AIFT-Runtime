@@ -60,6 +60,8 @@ class DeviceIdentityTests(unittest.TestCase):
 class VerdictTests(unittest.TestCase):
     def test_verdicts(self):
         r = acceptance.Run()
+        for cid in acceptance.PROVENANCE_REQUIRED:
+            r.add(cid, cid, "pass")
         r.add("a", "A", "pass")
         r.add("m", "M", "manual")
         self.assertEqual(r.verdict(True), "PASS")
@@ -69,6 +71,16 @@ class VerdictTests(unittest.TestCase):
         r.add("c", "C", "blocked")
         self.assertEqual(r.verdict(True), "BLOCKED")
         self.assertEqual(acceptance.EXIT["PASS-NON-PHYSICAL"], 10, "a non-physical pass never exits 0")
+
+    def test_physical_pass_requires_full_provenance(self):
+        r = acceptance.Run()
+        for cid in ("model_sha256", "archive_sha256", "runtime_binary"):
+            r.add(cid, cid, "pass")
+        r.add("attestation", "attestation", "skipped")
+        self.assertEqual(r.verdict(True), "INCOMPLETE")
+        self.assertEqual(acceptance.EXIT["INCOMPLETE"], 4)
+        r.checks[-1]["status"] = "pass"
+        self.assertEqual(r.verdict(True), "PASS")
 
     def test_record_hash_and_markdown(self):
         rec = {"schema": acceptance.SCHEMA, "started_at": "t0", "finished_at": "t1", "verdict": "PASS-NON-PHYSICAL",
@@ -168,6 +180,70 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
         self.assertIsInstance(res["min_available_mib"], int)
         self.assertIsInstance(res["peak_upstream_hwm_mib"], int)
 
+    def device(self):
+        return acceptance.device_identity(lambda _k: None, android=False)
+
+    def make_archive(self, payload: bytes) -> tuple[Path, str]:
+        import io
+        import tarfile
+        arc = self.tmp / f"rt-{len(payload)}.tar.gz"
+        with tarfile.open(arc, "w:gz") as tar:
+            info = tarfile.TarInfo("aetherion-runtime-linux-x64/bin/llama-server")
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+        digest = hashlib.sha256(arc.read_bytes()).hexdigest()
+        layout = install.Layout(self.home)
+        state = install.read_state(layout)
+        state["current"]["runtime_sha256"] = digest
+        install.write_state(layout, state)
+        return arc, digest
+
+    def test_archive_and_installed_binary_are_both_checked(self):
+        arc, _ = self.make_archive(self.binary.read_bytes())
+        record, _ = acceptance.run_acceptance(self.args(archive=str(arc), idle_seconds=0), device=self.device(),
+                                              existing_ports={})
+        by_id = {c["id"]: c["status"] for c in record["checks"]}
+        self.assertEqual((by_id["archive_sha256"], by_id["runtime_binary"]), ("pass", "pass"))
+        arc2, _ = self.make_archive(b"a different binary")
+        record, code = acceptance.run_acceptance(self.args(archive=str(arc2)), device=self.device(), existing_ports={})
+        by_id = {c["id"]: c["status"] for c in record["checks"]}
+        self.assertEqual((by_id["archive_sha256"], by_id["runtime_binary"], code), ("pass", "fail", 1))
+        self.assertNotIn("startup", by_id, "nothing launched with a mismatched binary")
+
+    def test_running_runtime_from_same_home_is_blocked_not_stopped(self):
+        layout = install.Layout(self.home)
+        sleep = shutil.which("sleep")
+        other = subprocess.Popen([sleep, "30"])
+        try:
+            (layout.run / "llama-server.pid").write_text(json.dumps({"pid": other.pid, "binary": sleep}))
+            record, code = acceptance.run_acceptance(self.args(), device=self.device(), existing_ports={})
+            self.assertEqual((record["verdict"], code), ("BLOCKED", 3))
+            self.assertIsNone(other.poll(), "the operator's runtime was not touched")
+        finally:
+            other.kill()
+            other.wait()
+            (layout.run / "llama-server.pid").unlink(missing_ok=True)
+
+    def test_interrupted_run_cleans_up_its_own_processes(self):
+        from unittest import mock
+        args = self.args()
+        real_chat = acceptance._chat
+        calls = {"n": 0}
+
+        def boom(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise KeyboardInterrupt("operator pressed Ctrl-C")
+            return real_chat(*a, **k)
+
+        with mock.patch.object(acceptance, "_chat", boom):
+            record, code = acceptance.run_acceptance(args, device=self.device(), existing_ports={})
+        by_id = {c["id"]: c for c in record["checks"]}
+        self.assertEqual((record["verdict"], code), ("FAIL", 1))
+        self.assertIn("KeyboardInterrupt", by_id["aborted"]["detail"])
+        self.assertTrue(service.port_free(args.gateway_port) and service.port_free(args.upstream_port))
+        self.assertFalse(service.owned_process_alive(install.Layout(self.home).run / "llama-server.pid"))
+
     def test_blocked_by_admission_launches_nothing(self):
         layout = install.Layout(self.home)
         state = install.read_state(layout)
@@ -197,6 +273,37 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
                                                  existing_ports={})
         self.assertEqual((record["verdict"], code), ("FAIL", 1))
         self.assertNotIn("startup", {c["id"] for c in record["checks"]})
+
+
+class OwnershipHelperTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc")
+    def test_signal_owned_refuses_wrong_parent_or_binary(self):
+        import signal as sig
+        sleep = shutil.which("sleep")
+        proc = subprocess.Popen([sleep, "30"])
+        try:
+            self.assertFalse(acceptance.signal_owned(proc.pid, sig.SIGKILL, proc.pid + 999999, sleep), "wrong parent")
+            self.assertFalse(acceptance.signal_owned(proc.pid, sig.SIGKILL, os.getpid(), "/bin/false"), "wrong binary")
+            self.assertIsNone(proc.poll(), "process untouched")
+            self.assertTrue(acceptance.signal_owned(proc.pid, sig.SIGKILL, os.getpid(), sleep))
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_archive_binary_sha256(self):
+        import io
+        import tarfile
+        with tempfile.TemporaryDirectory() as d:
+            arc = Path(d) / "rt.tar.gz"
+            with tarfile.open(arc, "w:gz") as tar:
+                for name, data in (("rt/bin/llama-server", b"ELF-ish"), ("rt/README", b"x")):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            self.assertEqual(acceptance.archive_binary_sha256(arc), hashlib.sha256(b"ELF-ish").hexdigest())
+            self.assertIsNone(acceptance.archive_binary_sha256(Path(d) / "missing.tar.gz"))
 
 
 def service_sha(path: Path) -> str:

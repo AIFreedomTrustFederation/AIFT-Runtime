@@ -6,7 +6,7 @@
 # Runs `aetherion-bootstrap acceptance` against the INSTALLED slot (run `install` first) and writes
 # record.json + record.md under $AETHERION_HOME/acceptance/<UTC timestamp>/ (or --out DIR).
 # It starts only its own gateway on free ports and never stops or restarts existing services.
-# Exit codes: 0 physical PASS · 10 PASS on non-physical hardware · 1 FAIL · 3 BLOCKED.
+# Exit codes: 0 physical PASS · 4 INCOMPLETE (provenance not fully verified) · 10 non-physical PASS · 1 FAIL · 3 BLOCKED.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

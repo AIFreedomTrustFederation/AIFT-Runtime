@@ -16,11 +16,15 @@ on:
       - "tests/test_aetherion_identity.py"
       - "tests/test_aetherion_release_bundle.py"
       - "tests/test_aetherion_release_workflow.py"
+      - "tests/test_aetherion_acceptance.py"
+      - "tests/fixtures/**"
+      - "runtime/android/**"
       - ".github/workflows/aetherion-runtime-build.yml"
   push:
     branches: [main]
     paths:
       - "runtime/bootstrap/**"
+      - "runtime/android/**"
       - ".github/workflows/aetherion-runtime-build.yml"
   workflow_dispatch:
     inputs:
@@ -119,6 +123,30 @@ jobs:
             --model qwen2.5-0.5b-instruct-q4km --verify | tee "$e2e/install.json"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d["verify"]["self_test"]; c=d["installed"]; assert d["verify"]["ready"] and t["passed"], d; assert c["edition"]=="community" and c["license_id"]=="Apache-2.0", c; open(c["license_file"]).read(); open(c["notice_file"]).read(); print("real inference:", t)' "$e2e/install.json"
           if ss -ltn | grep -qE ':18080\b'; then echo "llama-server still listening after verify" >&2; exit 1; fi
+
+      - name: Device acceptance harness on the real install (linux-x64, NON-PHYSICAL)
+        # Same command an operator runs on a phone. On a hosted runner it must report
+        # PASS-NON-PHYSICAL (exit 10): real inference, never physical acceptance.
+        if: matrix.target == 'linux-x64'
+        run: |
+          set -euo pipefail
+          export AETHERION_HOME="$RUNNER_TEMP/e2e/home"
+          rc=0
+          bash runtime/android/acceptance/aetherion-android-acceptance.sh \
+            --archive "$RUNNER_TEMP/out/aetherion-runtime-linux-x64.tar.gz" --idle-seconds 15 \
+            --memory-write-test --out "$RUNNER_TEMP/acceptance" || rc=$?
+          cat "$RUNNER_TEMP/acceptance/record.md" >> "$GITHUB_STEP_SUMMARY"
+          test "$rc" = 10 || { echo "harness exit $rc (expected 10 = PASS-NON-PHYSICAL)" >&2; exit 1; }
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["verdict"]=="PASS-NON-PHYSICAL" and r["physical"] is False, r["verdict"]; c={x["id"]:x["status"] for x in r["checks"]}; assert c["inference"]=="pass" and c["crash_recovery"]=="pass" and c["idle_reload"]=="pass", c; print(json.dumps(c))' "$RUNNER_TEMP/acceptance/record.json"
+          if ss -ltn | grep -qE ':(8796|18080)\b'; then echo "harness left a listener behind" >&2; exit 1; fi
+
+      - name: Upload acceptance record (linux-x64, non-physical)
+        if: always() && matrix.target == 'linux-x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aetherion-acceptance-linux-x64-nonphysical
+          path: ${{ runner.temp }}/acceptance/
+          if-no-files-found: warn
 
       - name: Upload runtime archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

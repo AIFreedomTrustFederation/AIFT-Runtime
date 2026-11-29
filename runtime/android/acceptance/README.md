@@ -20,14 +20,14 @@ The record lands in `~/.aetherion/acceptance/<UTC timestamp>/record.json` and `r
 Markdown file names the SHA-256 of the JSON. Post `record.md` (or attach `record.json`) to the PR
 being accepted.
 
-Exit codes: `0` physical PASS · `10` PASS on non-physical hardware · `1` FAIL · `3` BLOCKED.
+Exit codes: `0` physical PASS · `4` INCOMPLETE (physical and working, but `--archive --attest` provenance not fully verified) · `10` PASS on non-physical hardware · `1` FAIL · `3` BLOCKED.
 
 ## What it checks
 
 | Check | How |
 |---|---|
 | Physical device | `getprop` model/hardware/fingerprint; qemu, goldfish/ranchu, `sdk_gphone`, generic fingerprints are emulators. Only Android + arm64 + known properties + no emulator marker is physical. |
-| Provenance | Model bytes re-hashed against the slot; `--archive` re-hashed against the installed archive digest; `--attest` runs `gh attestation verify --repo AIFreedomTrustFederation/AIFT-Runtime`. License file present. |
+| Provenance | Model bytes re-hashed against the slot; `--archive` re-hashed against the installed archive digest, and the installed `llama-server` must be byte-identical to the one inside it; `--attest` runs `gh attestation verify --repo AIFreedomTrustFederation/AIFT-Runtime`. License file present. A physical run without all four is **INCOMPLETE**, never PASS. |
 | Admission | The same two gates `serve` uses: the 2048 MiB Android available-memory floor and the weights + KV + overhead + reserve estimate. If either fails the result is **BLOCKED** and nothing is launched. |
 | Startup | Its own `serve` child on free ports (startup self-test included). |
 | Inference | Real chat completion; prompt and generation tokens/second from llama.cpp `timings`. |
@@ -46,7 +46,14 @@ Exit codes: `0` physical PASS · `10` PASS on non-physical hardware · `1` FAIL 
 
 The harness never stops, restarts or kills a process it did not start, and never frees memory by
 terminating other services. If `8796`/`18080` are already in use it reports BLOCKED; choose other
-ports with `--gateway-port` / `--upstream-port` or stop that process yourself.
+ports with `--gateway-port` / `--upstream-port` or stop that process yourself. If a runtime
+started from the same install root is already running (its PID record is live), the run is
+BLOCKED too, so the harness never takes over that service's records.
+
+Signals go only to the llama-server whose PID record, binary and parent PID (this run's gateway)
+all match, through a pidfd where the kernel supports it. On Ctrl-C, an exception or a gateway
+crash, the harness still stops its own gateway, stops any llama-server that gateway started and
+left behind (reported as a FAIL), and writes the record.
 
 ## What a record is not
 

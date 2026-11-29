@@ -33,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -45,7 +46,9 @@ LOOPBACK = "127.0.0.1"
 EXISTING_SERVICES = {8080: "/health", 8794: "/health"}  # observed only, never touched
 REPO = "AIFreedomTrustFederation/AIFT-Runtime"
 EMULATOR_HARDWARE = {"goldfish", "ranchu", "vbox86", "cutf_cvm", "gce_x86"}
-EXIT = {"PASS": 0, "FAIL": 1, "BLOCKED": 3, "PASS-NON-PHYSICAL": 10}
+EXIT = {"PASS": 0, "FAIL": 1, "BLOCKED": 3, "INCOMPLETE": 4, "PASS-NON-PHYSICAL": 10}
+# A physical PASS requires the full provenance chain, not just a working runtime.
+PROVENANCE_REQUIRED = ("model_sha256", "archive_sha256", "runtime_binary", "attestation")
 
 
 # --- device ---------------------------------------------------------------------------------------
@@ -115,6 +118,57 @@ def _pid_record(pid_file: Path) -> dict | None:
     try:
         return json.loads(pid_file.read_text())
     except (OSError, ValueError):
+        return None
+
+
+def signal_owned(pid: int, sig: int, owner_ppid: int, binary: str) -> bool:
+    """Signal ``pid`` only if it runs ``binary`` and is a child of ``owner_ppid``.
+
+    Where the kernel supports pidfd (Linux >= 5.3) the check and the signal use the same process
+    handle, so a PID reused in between cannot be hit. Older kernels (Android 4.19) fall back to
+    check-then-kill, with the ownership re-checked immediately before the signal.
+    """
+    def owned() -> bool:
+        try:
+            exe = os.path.realpath(os.readlink(f"/proc/{pid}/exe"))
+        except OSError:
+            return False
+        return exe == os.path.realpath(binary) and _proc_status(pid).get("PPid") == owner_ppid
+
+    pidfd = None
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            pidfd = None
+    try:
+        if not owned():
+            return False
+        if pidfd is not None:
+            signal.pidfd_send_signal(pidfd, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def archive_binary_sha256(archive: Path, name: str = "llama-server") -> str | None:
+    """SHA-256 of the single regular file called ``name`` inside a runtime tar.gz (None if absent/ambiguous)."""
+    try:
+        with tarfile.open(archive, "r:*") as tar:
+            members = [m for m in tar.getmembers() if m.isfile() and Path(m.name).name == name]
+            if len(members) != 1:
+                return None
+            fh = tar.extractfile(members[0])
+            h = hashlib.sha256()
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+            return h.hexdigest()
+    except (OSError, tarfile.TarError):
         return None
 
 
@@ -380,7 +434,12 @@ class Run:
             return "BLOCKED"
         if "fail" in statuses:
             return "FAIL"
-        return "PASS" if physical else "PASS-NON-PHYSICAL"
+        if not physical:
+            return "PASS-NON-PHYSICAL"
+        by_id = {c["id"]: c["status"] for c in self.checks}
+        if any(by_id.get(k) != "pass" for k in PROVENANCE_REQUIRED):
+            return "INCOMPLETE"  # physical and working, but provenance was not fully verified
+        return "PASS"
 
 
 def _wait_state(client: Client, want: str, timeout: float, token=None) -> tuple[bool, dict, float]:
@@ -473,6 +532,11 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
         digest = _sha256(archive) if archive.is_file() else None
         run.add("archive_sha256", "Runtime archive digest matches the installed slot",
                 "pass" if digest == cur.get("runtime_sha256") else "fail", digest or "archive not found")
+        inner = archive_binary_sha256(archive) if digest else None
+        installed = record["slot"].get("runtime_bin_sha256")
+        run.add("runtime_binary", "Installed runtime binary is byte-identical to the archive's llama-server",
+                "pass" if inner and inner == installed else "fail",
+                f"archive {str(inner)[:16]}, installed {str(installed)[:16]}")
         if args.attest:
             gh = shutil.which("gh")
             if not gh:
@@ -487,6 +551,8 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
     else:
         run.add("archive_sha256", "Runtime archive digest", "skipped",
                 "pass --archive <downloaded archive> to re-check the digest")
+        run.add("runtime_binary", "Installed runtime binary vs archive", "skipped", "needs --archive")
+        run.add("attestation", "Build provenance attestation", "skipped", "needs --archive and --attest")
     if any(c["status"] == "fail" for c in run.checks):
         return finish()
 
@@ -500,6 +566,14 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
                 "Free it yourself or choose --gateway-port/--upstream-port")
         return finish()
     run.add("ports", "Harness ports are free", "pass", f"gateway {args.gateway_port}, upstream {args.upstream_port}")
+    for name in ("llama-server.pid", "llama-server-verify.pid"):
+        pf = layout.run / name
+        if service.owned_process_alive(pf):
+            run.add("home_idle", "No Aetherion runtime from this home is already running", "blocked",
+                    f"{pf} records running pid {(_pid_record(pf) or {}).get('pid')}; stop that service yourself "
+                    "(this harness never stops it) and re-run")
+            return finish()
+    run.add("home_idle", "No Aetherion runtime from this home is already running", "pass")
     hw = hardware.detect(layout.home)
     admission = manifest.launch_admission(cur, hw)
     ok, reason, est = resources.admit(dict(cur, ctx_size=admission["context"]), hw,
@@ -515,18 +589,35 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
             f"available {admission['available_mib']} MiB ≥ required {admission['required_mib']} MiB; "
             f"context {admission['context']}")
 
-    # Start -------------------------------------------------------------------------------------
+    # Start; everything from here runs under guaranteed cleanup -----------------------------------
     pid_file = layout.run / "llama-server.pid"
     sampler = Sampler(pid_file)
     sampler.start()
     gw = Gateway(layout.home, args.gateway_port, args.upstream_port, args.idle_seconds, args.memory_write_test)
+    run_start = time.time()
+    try:
+        _lifecycle(args, run, record, layout, cur, hw, admission, gw, pid_file, existing_ports, before)
+    except BaseException as exc:  # includes KeyboardInterrupt: still clean up and write the record
+        run.add("aborted", "Run finished without interruption", "fail", f"{type(exc).__name__}: {exc}"[:300])
+    finally:
+        gw.stop()
+        rec = _pid_record(pid_file)
+        if rec and int(rec.get("started", 0)) >= int(run_start) - 1 and service.owned_process_alive(pid_file):
+            # The gateway child died and left the llama-server it started: this run's own process.
+            service.stop(pid_file)
+            run.add("orphan", "No runtime process left behind", "fail",
+                    f"pid {rec.get('pid')} started by this run's gateway outlived it; stopped")
+    return finish(None, sampler)
+
+
+def _lifecycle(args, run, record, layout, cur, hw, admission, gw, pid_file, existing_ports, before):
     readiness = service.readiness_timeout(cur["model_size"], (hw.get("memory") or {}).get("total_mib"),
                                           hw.get("cpu_count"))
     res = gw.start(readiness * 2 + 120)
     if not res["ok"]:
         run.add("startup", "Gateway + runtime startup", "fail", res.get("reason") or f"exit {res.get('exit_code')}",
                 output=res.get("output"))
-        return finish(gw, sampler)
+        return
     run.add("startup", "Gateway + runtime startup (startup self-test included)", "pass", f"{res['seconds']} s",
             self_test=(gw.serving or {}).get("self_test"))
     client = Client(args.gateway_port)
@@ -605,12 +696,10 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
 
     # Crash recovery: kill ONLY the llama-server our gateway child started
     rec = _pid_record(pid_file)
-    owned = bool(rec and service.owned_process_alive(pid_file)
-                 and _proc_status(int(rec["pid"])).get("PPid") == gw.proc.pid)
-    if not owned:
+    killed = bool(rec and signal_owned(int(rec["pid"]), signal.SIGKILL, gw.proc.pid, rec.get("binary", "")))
+    if not killed:
         run.add("crash_recovery", "Crash recovery", "fail", "could not prove ownership of the runtime process; not killed")
     else:
-        os.kill(int(rec["pid"]), signal.SIGKILL)
         seen, cdoc, _ = _wait_state(client, "idle", 30)
         rs, rec_ = _chat(client, owner, "Say hello again.", max_tokens=16)
         back, bdoc, _ = _wait_state(client, "ready", 30)
@@ -667,7 +756,6 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
     run.add("desktop", "Universal Desktop on this device reaches the gateway", "manual",
             "operator step: start `serve`, open https://aifreedomtrust.com/os/ in this device's browser, allow "
             "loopback, pair with the code shown in the terminal, send one message, then Disconnect & revoke")
-    return finish(None, sampler)
 
 
 # --- record output ------------------------------------------------------------------------------
