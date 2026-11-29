@@ -104,6 +104,35 @@ class MemoryTests(unittest.TestCase):
             identity.budget(100)
         self.assertEqual(identity.fibonacci_boundaries(21), [1, 2, 3, 5, 8, 13, 21])
 
+    def test_recall_scoped_and_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            layer = identity.IdentityLayer(Path(directory), journal=True)
+            layer.append(None, "user", "The garden is east.")
+            layer.append(None, "assistant", "The garden is west.")
+            layer.append("https://aifreedomtrust.com", "user", "The garden is north.")
+            result = layer.recall(None, "garden")
+            self.assertEqual(result["status"], "verified")
+            self.assertEqual([m["excerpt"] for m in result["matches"]], ["The garden is east."])
+            self.assertEqual(layer.recall("https://aifreedomtrust.com", "garden")["matches"][0]["excerpt"], "The garden is north.")
+            self.assertEqual(layer.recall("https://other.example", "garden")["status"], "empty")
+            roots = Path(directory) / "memory/local-owner/roots.jsonl"
+            roots.write_text(roots.read_text().replace("east", "south"))
+            self.assertEqual(layer.recall(None, "garden")["status"], "integrity_failed")
+            self.assertEqual(layer.recall(None, "garden")["matches"], [])
+
+    def test_recall_limit_and_no_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home)
+            self.assertEqual(layer.recall(None, "garden")["status"], "empty")
+            self.assertFalse((home / "memory").exists())
+            roots = home / "memory/local-owner/roots.jsonl"
+            roots.parent.mkdir(parents=True)
+            roots.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+            self.assertEqual(layer.recall(None, "garden")["status"], "journal_limit")
+            with self.assertRaises(ValueError):
+                layer.recall(None, " ")
+
     def test_cli_memory_verify(self):
         home = Path(tempfile.mkdtemp())
         layer = identity.IdentityLayer(home, journal=True)
