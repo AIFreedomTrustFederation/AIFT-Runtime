@@ -142,7 +142,8 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(pick(3000, "lightweight"), "qwen2.5-0.5b-instruct-q4km")
         self.assertEqual(pick(6000, "mobile"), "olmo-2-0425-1b-instruct-q4km")
         self.assertEqual(pick(12000, "standard"), "qwen2.5-1.5b-instruct-q4km")
-        self.assertEqual(pick(32000, "advanced"), "qwen2.5-1.5b-instruct-q4km")  # 7B tier not yet eligible
+        self.assertEqual(pick(32000, "advanced"), "qwen2.5-1.5b-instruct-q4km")  # 7B tier not approved
+        self.assertEqual(pick(65536, "workstation"), "qwen2.5-1.5b-instruct-q4km")
         self.assertIsNone(manifest.pick_model(self.doc, hw(512, "lightweight"), edition="community"))
         self.assertEqual(manifest.pick_model(self.doc, hw(6000, "mobile"), edition="research")["id"],
                          "qwen2.5-3b-instruct-q4km-research")
@@ -158,6 +159,91 @@ class CatalogTests(unittest.TestCase):
             manifest.merge([self.doc, self.doc])
         cmd = service.build_command(Path("/b"), Path("/m"), 1, Path("/k"), extra=["--chat-template", "chatml"])
         self.assertIn("chatml", cmd)
+
+
+class LockedDefaultsTests(unittest.TestCase):
+    """Owner-approved Community defaults (2026-11-29): 0.5B / OLMo 2 1B / 1.5B; Olmo 3 7B not approved."""
+
+    LOCKED = {"lightweight": "qwen2.5-0.5b-instruct-q4km", "mobile": "olmo-2-0425-1b-instruct-q4km",
+              "standard": "qwen2.5-1.5b-instruct-q4km", "advanced": "qwen2.5-1.5b-instruct-q4km",
+              "professional": "qwen2.5-1.5b-instruct-q4km", "workstation": "qwen2.5-1.5b-instruct-q4km"}
+
+    def setUp(self):
+        self.doc = manifest.load(CATALOG)
+
+    @staticmethod
+    def hw(total, profile, disk=100000, arch="arm64"):
+        return {"memory": {"total_mib": total}, "disk_free_mib": disk, "arch": arch, "profile": profile}
+
+    def test_catalog_locks_the_approved_table(self):
+        self.assertEqual(self.doc["defaults"]["community"], self.LOCKED)
+        o3 = next(m for m in self.doc["models"] if m["id"] == "olmo-3-7b-instruct-q4km")
+        self.assertIs(o3["record"]["release_eligible"], False)
+        self.assertNotIn("olmo-3-7b-instruct-q4km", self.doc["defaults"]["community"].values())
+
+    def test_every_profile_gets_its_locked_default(self):
+        totals = {"lightweight": 3000, "mobile": 6000, "standard": 12000, "advanced": 24000,
+                  "professional": 48000, "workstation": 131072}
+        for profile, total in totals.items():
+            with self.subTest(profile):
+                for arch in ("x64", "arm64"):
+                    got = manifest.pick_model(self.doc, self.hw(total, profile, arch=arch), edition="community")
+                    self.assertEqual(got["id"], self.LOCKED[profile])
+
+    def test_steps_down_when_the_default_does_not_fit(self):
+        pick = lambda **kw: manifest.pick_model(self.doc, self.hw(**kw), edition="community")
+        self.assertEqual(pick(total=12000, profile="standard", disk=1300)["id"], "olmo-2-0425-1b-instruct-q4km")
+        self.assertEqual(pick(total=6000, profile="mobile", disk=1000)["id"], "qwen2.5-0.5b-instruct-q4km")
+        self.assertIsNone(pick(total=6000, profile="mobile", disk=100))
+
+    def test_locked_default_beats_largest_fit(self):
+        doc = copy.deepcopy(self.doc)
+        olmo3 = next(m for m in doc["models"] if m["id"] == "olmo-3-7b-instruct-q4km")
+        olmo3["record"]["release_eligible"] = True  # even if someone flips the flag...
+        got = manifest.pick_model(doc, self.hw(32000, "advanced"), edition="community")
+        self.assertEqual(got["id"], "qwen2.5-1.5b-instruct-q4km")  # ...the locked table still decides
+        del doc["defaults"]
+        self.assertEqual(manifest.pick_model(doc, self.hw(32000, "advanced"), edition="community")["id"],
+                         "olmo-3-7b-instruct-q4km")  # legacy largest-fit only without a table
+
+    def test_defaults_validation(self):
+        def bad(mutate):
+            doc = copy.deepcopy(self.doc)
+            mutate(doc["defaults"])
+            with self.assertRaises(manifest.ManifestError):
+                manifest.validate(doc)
+        bad(lambda d: d["community"].__setitem__("advanced", "olmo-3-7b-instruct-q4km"))  # not release-eligible
+        bad(lambda d: d["community"].__setitem__("mobile", "qwen2.5-3b-instruct-q4km-research"))  # wrong edition
+        bad(lambda d: d["community"].__setitem__("lightweight", "qwen2.5-1.5b-instruct-q4km"))  # too big
+        bad(lambda d: d["community"].__setitem__("huge", "qwen2.5-1.5b-instruct-q4km"))
+        bad(lambda d: d["community"].__setitem__("standard", "missing-model"))
+        bad(lambda d: d.__setitem__("enterprise", {}))
+
+    def test_merge_keeps_defaults_and_rejects_conflicts(self):
+        runtime_only = {"schema": "aift.aetherion.release-manifest.v1", "version": "r", "channel": "test",
+                        "runtimes": [{"target": "linux-x64", "format": "tar.gz", "entrypoint": "a/b",
+                                      "urls": ["https://example.org/a.tar.gz"], "sha256": SHA, "size": 1,
+                                      "license": {"id": "MIT", "redistribution": "allowed"}}]}
+        merged = manifest.merge([manifest.validate(runtime_only), self.doc])
+        self.assertEqual(merged["defaults"]["community"], self.LOCKED)
+        twin = copy.deepcopy(self.doc)
+        twin["models"] = []
+        twin["defaults"] = {"community": {}}
+        twin["runtimes"] = runtime_only["runtimes"]
+        with self.assertRaises(manifest.ManifestError):
+            manifest.merge([self.doc, twin])
+
+    def test_plan_reports_locked_selection(self):
+        target = hardware.detect()["target"]
+        if not manifest.TARGET_RE.match(target):
+            self.skipTest("unsupported host")
+        out = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            cli.main(["--home", tempfile.mkdtemp(), "plan", "--manifest", str(CATALOG)])
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan["selection"], "catalog-default")
+        self.assertEqual(plan["model"]["id"], self.LOCKED.get(hardware.detect()["profile"], plan["model"]["id"]))
 
 
 class ResearchInstallTests(unittest.TestCase):
@@ -248,6 +334,110 @@ class StatusAcceptanceTests(unittest.TestCase):
     def test_not_accepted_without_evidence(self):
         _, body = self._status({})
         self.assertFalse(body["accepted"])
+
+
+class OriginPolicyTests(unittest.TestCase):
+    def _gw(self, **kw):
+        st = gateway.GatewayState(port=0, upstream_port=None, upstream_key="k", owner_token="owner",
+                                  announce=lambda m: setattr(self, "announced", m), **kw)
+        srv = gateway.serve(st)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return st
+
+    def _req(self, st, method, path, origin=None, body=None, token=None):
+        conn = http.client.HTTPConnection("127.0.0.1", st.port, timeout=5)
+        headers = {"Host": f"127.0.0.1:{st.port}"}
+        if origin:
+            headers["Origin"] = origin
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(data))
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp, (json.loads(raw) if raw else None)
+
+    def test_production_origins_always_present(self):
+        class A:
+            allow_origin = ["https://preview.example.org"]
+            allow_origin_pattern = None
+            no_default_origins = False
+        home = Path(tempfile.mkdtemp())
+        layout = cli.install.Layout(home) if hasattr(cli.install, "Layout") else None
+        if layout is None:
+            self.skipTest("layout helper unavailable")
+        got = cli._origins(A, layout)
+        self.assertIn("https://aifreedomtrust.com", got)
+        self.assertIn("https://www.aifreedomtrust.com", got)
+        self.assertIn("https://preview.example.org", got)
+        self.assertEqual(cli._origin_patterns(A, layout), [])
+
+    def test_wildcards_rejected_in_exact_allowlist_and_broad_patterns(self):
+        for bad in ("*", "https://*.aifreedomtrust.pages.dev", "https://aifreedomtrust.com/", "http://evil.example"):
+            with self.assertRaises(ValueError):
+                gateway.GatewayState(port=0, upstream_port=None, upstream_key="k", owner_token="o", allowed_origins=[bad])
+        for bad in ("https://*.pages.dev", "https://*.github.io", "https://*.*.aifreedomtrust.pages.dev",
+                    "http://*.aifreedomtrust.pages.dev", "https://*.aifreedomtrust.pages.dev:443", "*"):
+            with self.assertRaises(ValueError):
+                gateway.OriginPattern(bad)
+
+    def test_preview_pattern_is_off_by_default(self):
+        st = self._gw(allowed_origins=["https://aifreedomtrust.com"])
+        resp, body = self._req(st, "GET", "/aetherion/v1/status", origin="https://abc123.aifreedomtrust.pages.dev")
+        self.assertEqual((resp.status, body["code"]), (403, "origin_not_allowed"))
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+
+    def test_explicit_preview_pattern(self):
+        st = self._gw(allowed_origins=["https://aifreedomtrust.com"],
+                      allowed_origin_patterns=["https://*.aifreedomtrust.pages.dev"])
+        good = "https://feat-desktop.aifreedomtrust.pages.dev"
+        resp, body = self._req(st, "GET", "/aetherion/v1/status", origin=good)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), good)
+        self.assertEqual(resp.getheader("Vary"), "Origin")
+        for bad in ("https://a.b.aifreedomtrust.pages.dev", "https://x.aifreedomtrust.pages.dev.evil.example",
+                    "http://x.aifreedomtrust.pages.dev", "https://other.pages.dev"):
+            with self.subTest(bad):
+                resp, body = self._req(st, "GET", "/aetherion/v1/status", origin=bad)
+                self.assertEqual(resp.status, 403)
+        # pairing from a preview origin yields a session bound to exactly that origin
+        resp, start = self._req(st, "POST", "/aetherion/v1/pair/start", origin=good, body={})
+        code = self.announced.split("Code: ")[1].split()[0]
+        resp, done = self._req(st, "POST", "/aetherion/v1/pair/complete", origin=good,
+                               body={"pairing_id": start["pairing_id"], "code": code})
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(st.authorized(done["token"], good))
+        self.assertFalse(st.authorized(done["token"], "https://other.aifreedomtrust.pages.dev"))
+
+    def test_error_codes_are_stable(self):
+        st = self._gw(allowed_origins=["https://aifreedomtrust.com"])
+        o = "https://aifreedomtrust.com"
+        cases = [
+            (("GET", "/v1/models", o, None, None), 401, "unauthorized"),
+            (("GET", "/v1/models", o, None, "owner"), 503, "runtime_offline"),
+            (("GET", "/nope", o, None, "owner"), 404, "not_found"),
+            (("POST", "/aetherion/v1/pair/start", None, {}, None), 400, "origin_required"),
+            (("POST", "/aetherion/v1/pair/complete", o, {"pairing_id": "x", "code": "123456"}, None), 403, "pairing_failed"),
+            (("DELETE", "/aetherion/v1/pair", o, None, "nope"), 401, "unauthorized"),
+        ]
+        for (method, path, origin, body, token), status, code in cases:
+            with self.subTest(path=path, status=status):
+                resp, payload = self._req(st, method, path, origin=origin, body=body, token=token)
+                self.assertEqual((resp.status, payload["code"]), (status, code))
+        st.upstream_port = 9  # nothing listens on the discard port
+        resp, payload = self._req(st, "POST", "/v1/chat/completions", origin=o,
+                                  body={"messages": [], "max_tokens": "9"}, token="owner")
+        self.assertEqual((resp.status, payload["code"]), (400, "invalid_generation_options"))
+        conn = http.client.HTTPConnection("127.0.0.1", st.port, timeout=5)
+        conn.request("GET", "/aetherion/v1/status", headers={"Host": "evil.example"})
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, json.loads(resp.read())["code"]), (421, "host_not_allowed"))
 
 
 if __name__ == "__main__":

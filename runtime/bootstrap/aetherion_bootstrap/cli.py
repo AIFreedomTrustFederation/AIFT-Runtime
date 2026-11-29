@@ -59,7 +59,10 @@ def cmd_plan(args) -> int:
     doc, hw, rt, model = _plan(args, layout)
     eligible, excluded = manifest.edition_models(doc, args.edition, args.allow_file_urls)
     _print({
-        "edition": args.edition, "eligible_models": [m["id"] for m in eligible], "excluded_models": excluded,
+        "edition": args.edition,
+        "selection": "named" if args.model else (
+            "catalog-default" if (doc.get("defaults") or {}).get(args.edition) is not None else "largest-fit"),
+        "eligible_models": [m["id"] for m in eligible], "excluded_models": excluded,
         "manifest_version": doc["version"], "channel": doc["channel"], "target": hw["target"],
         "profile": hw["profile"], "runtime": rt and {k: rt[k] for k in ("target", "size", "sha256")},
         "model": model and {k: model.get(k) for k in ("id", "base_model", "quantization", "size", "sha256", "license")},
@@ -208,13 +211,26 @@ def cmd_rollback(args) -> int:
     return 0
 
 
-def _origins(args, layout):
-    origins = list(args.allow_origin or [])
+def _gateway_config(layout) -> dict:
     try:
-        origins += json.loads(layout.gateway_config.read_text()).get("allowed_origins", [])
+        cfg = json.loads(layout.gateway_config.read_text())
     except (OSError, ValueError):
-        pass
-    return sorted(set(origins or DEFAULT_ORIGINS))
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _origins(args, layout):
+    """Production origins are always allowed; extra exact origins come from flags or gateway.json."""
+    cfg = _gateway_config(layout)
+    origins = [] if args.no_default_origins else list(DEFAULT_ORIGINS)
+    origins += list(args.allow_origin or []) + list(cfg.get("allowed_origins", []))
+    return sorted(set(origins))
+
+
+def _origin_patterns(args, layout):
+    """Wildcard preview patterns are OFF unless explicitly configured (flag or gateway.json)."""
+    cfg = _gateway_config(layout)
+    return sorted(set(list(args.allow_origin_pattern or []) + list(cfg.get("allowed_origin_patterns", []))))
 
 
 def cmd_serve(args) -> int:
@@ -231,6 +247,7 @@ def cmd_serve(args) -> int:
     gw = GatewayState(port=args.gateway_port, upstream_port=args.upstream_port, upstream_key=key,
                       owner_token=install.write_secret(layout.gateway_token),
                       allowed_origins=_origins(args, layout),
+                      allowed_origin_patterns=_origin_patterns(args, layout),
                       tokens_per_second=test.get("predicted_per_second"),
                       acceptance={"model_verified": res.get("model_verified", False),
                                   "listed_models": res.get("model_ids"),
@@ -238,7 +255,8 @@ def cmd_serve(args) -> int:
                                   "edition": cur.get("edition"), "model_sha256": cur.get("model_sha256")})
     server = serve(gw)
     print(json.dumps({"event": "serving", "gateway": f"http://127.0.0.1:{gw.port}", "upstream_port": args.upstream_port,
-                      "allowed_origins": sorted(gw.allowed), "self_test": test}), flush=True)
+                      "allowed_origins": sorted(gw.allowed),
+                      "allowed_origin_patterns": [p.pattern for p in gw.patterns], "self_test": test}), flush=True)
     stop_event = threading.Event()
 
     def _shutdown(*_):
@@ -296,7 +314,11 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--threads", type=int)
         s.add_argument("--timeout", type=float, help="override adaptive readiness timeout (seconds)")
         s.add_argument("--skip-selftest", action="store_true")
-        s.add_argument("--allow-origin", action="append", help="exact origin to allow (repeatable)")
+        s.add_argument("--allow-origin", action="append", help="extra exact origin to allow (repeatable)")
+        s.add_argument("--allow-origin-pattern", action="append",
+                       help="explicit preview pattern of the form https://*.<project>.pages.dev (repeatable; off by default)")
+        s.add_argument("--no-default-origins", action="store_true",
+                       help="do not allow the production origins (development only)")
         s.set_defaults(func=func)
     u = sub.add_parser("unit")
     u.add_argument("kind", choices=["systemd", "launchd", "windows"])

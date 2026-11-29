@@ -1,7 +1,24 @@
 {
   "schema": "aift.aetherion.release-manifest.v1",
-  "version": "aetherion-models-2026.11.29",
+  "version": "aetherion-models-2026.11.29.2",
   "channel": "preview",
+  "defaults": {
+    "community": {
+      "lightweight": "qwen2.5-0.5b-instruct-q4km",
+      "mobile": "olmo-2-0425-1b-instruct-q4km",
+      "standard": "qwen2.5-1.5b-instruct-q4km",
+      "advanced": "qwen2.5-1.5b-instruct-q4km",
+      "professional": "qwen2.5-1.5b-instruct-q4km",
+      "workstation": "qwen2.5-1.5b-instruct-q4km"
+    },
+    "research": {
+      "mobile": "qwen2.5-3b-instruct-q4km-research",
+      "standard": "qwen2.5-3b-instruct-q4km-research",
+      "advanced": "qwen2.5-3b-instruct-q4km-research",
+      "professional": "qwen2.5-3b-instruct-q4km-research",
+      "workstation": "qwen2.5-3b-instruct-q4km-research"
+    }
+  },
   "runtimes": [],
   "models": [
     {

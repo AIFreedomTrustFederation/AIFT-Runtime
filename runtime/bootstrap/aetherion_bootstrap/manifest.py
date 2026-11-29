@@ -106,7 +106,37 @@ def validate(doc: dict, allow_file_urls: bool = False) -> dict:
             raise ManifestError(f"{where}.chat_template: name of a llama.cpp built-in template, e.g. chatml")
         if not isinstance(model.get("base_model"), str) or not model["base_model"]:
             raise ManifestError(f"{where}.base_model: upstream model identity required")
+    _validate_defaults(doc)
     return doc
+
+
+DEFAULT_EDITIONS = ("community", "research", "genesis")
+
+
+def _validate_defaults(doc: dict) -> None:
+    """Optional ``defaults``: {edition: {device profile: model id}} — the locked per-profile choice."""
+    defaults = doc.get("defaults")
+    if defaults is None:
+        return
+    if not isinstance(defaults, dict):
+        raise ManifestError("defaults: object {edition: {profile: model id}}")
+    by_id = {m["id"]: m for m in doc.get("models", [])}
+    for edition, table in defaults.items():
+        if edition not in DEFAULT_EDITIONS or not isinstance(table, dict):
+            raise ManifestError(f"defaults.{edition}: unknown edition or not an object")
+        for profile, mid in table.items():
+            where = f"defaults.{edition}.{profile}"
+            if profile not in PROFILE_ORDER:
+                raise ManifestError(f"{where}: unknown profile")
+            model = by_id.get(mid)
+            if model is None:
+                raise ManifestError(f"{where}: model {mid!r} is not in this manifest")
+            if (model.get("record") or {}).get("edition") != edition:
+                raise ManifestError(f"{where}: model {mid!r} is not a {edition} edition model")
+            if (model.get("record") or {}).get("release_eligible") is not True:
+                raise ManifestError(f"{where}: model {mid!r} is not release-eligible and cannot be a default")
+            if PROFILE_ORDER.index(model["profile"]) > PROFILE_ORDER.index(profile):
+                raise ManifestError(f"{where}: model {mid!r} needs a larger profile ({model['profile']})")
 
 
 def merge(docs: list[dict]) -> dict:
@@ -121,6 +151,14 @@ def merge(docs: list[dict]) -> dict:
     ids = [m["id"] for m in merged["models"]]
     if len(ids) != len(set(ids)):
         raise ManifestError("duplicate model ids across manifests")
+    defaults: dict = {}
+    for d in docs:
+        for edition, table in (d.get("defaults") or {}).items():
+            if edition in defaults:
+                raise ManifestError(f"defaults.{edition}: defined by more than one manifest")
+            defaults[edition] = table
+    if defaults:
+        merged["defaults"] = defaults
     return merged
 
 
@@ -152,7 +190,12 @@ def edition_models(doc: dict, edition: str, allow_file_urls: bool = False) -> tu
 
 def pick_model(doc: dict, hardware: dict, model_id: str | None = None, edition: str | None = None,
                allow_file_urls: bool = False) -> dict | None:
-    """Choose the largest-profile model that fits the device (within an edition), or the named one."""
+    """Choose the model for this device within an edition, or the named one.
+
+    If the manifest locks ``defaults`` for the edition, the default for the device profile is used,
+    stepping down one profile at a time when that default does not fit (RAM, disk, arch) or is not
+    eligible. Only editions without a defaults table fall back to the largest model that fits.
+    """
     models = doc.get("models", []) if edition is None else edition_models(doc, edition, allow_file_urls)[0]
     if model_id:
         return next((m for m in models if m["id"] == model_id), None)
@@ -160,17 +203,25 @@ def pick_model(doc: dict, hardware: dict, model_id: str | None = None, edition: 
     disk = hardware.get("disk_free_mib")
     arch = hardware.get("arch")
     limit = PROFILE_ORDER.index(hardware.get("profile", "lightweight"))
-    fits = []
-    for m in models:
+
+    def fits_device(m):
         hw = m["min_hardware"]
         if hw["ram_mib"] > total:
-            continue
+            return False
         if disk is not None and hw["disk_mib"] > disk:
-            continue
+            return False
         if hw.get("arch") and arch not in hw["arch"]:
-            continue
-        if PROFILE_ORDER.index(m["profile"]) > limit:
-            continue
-        fits.append(m)
+            return False
+        return PROFILE_ORDER.index(m["profile"]) <= limit
+
+    table = (doc.get("defaults") or {}).get(edition) if edition else None
+    if table is not None:
+        by_id = {m["id"]: m for m in models}
+        for profile in reversed(PROFILE_ORDER[:limit + 1]):
+            m = by_id.get(table.get(profile, ""))
+            if m is not None and fits_device(m):
+                return m
+        return None
+    fits = [m for m in models if fits_device(m)]
     fits.sort(key=lambda m: (PROFILE_ORDER.index(m["profile"]), m["size"]), reverse=True)
     return fits[0] if fits else None
