@@ -113,9 +113,19 @@ Enforcement in `install`:
 5. A defence-in-depth eligibility check runs again just before activation. `serve` re-hashes the
    model before starting it and refuses to start on a mismatch.
 
-The evaluation behind the Community defaults is in [`MODEL-EVALUATION.md`](MODEL-EVALUATION.md):
-lightweight → Qwen2.5-0.5B, mobile → OLMo 2 1B, standard → Qwen2.5-1.5B, advanced+ → Qwen2.5-1.5B
-until a 7B tier is approved.
+**Locked Community defaults (owner-approved 2026-11-29),** recorded in the catalog's
+`defaults` table and enforced by tests:
+
+| Device profile | Default model |
+| --- | --- |
+| lightweight | `qwen2.5-0.5b-instruct-q4km` |
+| mobile | `olmo-2-0425-1b-instruct-q4km` |
+| standard, advanced, professional, workstation | `qwen2.5-1.5b-instruct-q4km` (until a 7B model is approved) |
+
+Olmo 3 7B was **not approved** and stays `release_eligible: false`. Any `defaults` entry must name
+a release-eligible model of that edition whose profile does not exceed the table's profile, so
+an ineligible model cannot become a default. The Research table maps mobile and above to
+`qwen2.5-3b-instruct-q4km-research` (opt-in only). Evidence: [`MODEL-EVALUATION.md`](MODEL-EVALUATION.md).
 
 **Provenance and signatures.**
 
@@ -150,9 +160,10 @@ until a 7B tier is approved.
 | 32–64 GB | professional | 14B–32B |
 | ≥ 64 GB | workstation | 32B+ |
 
-**These are engineering targets, not verified hardware requirements.** Selection = the largest
-manifest model whose `min_hardware` (RAM, disk, arch) fits and whose profile does not exceed
-the device profile; then a measured load + generation self-test must pass before the model is
+**These are engineering targets, not verified hardware requirements.** Selection: if the model
+catalog has a `defaults` table for the edition, use the **locked default** for the device profile.
+If that model does not fit (`min_hardware` RAM, disk, arch) or is not eligible, step down one
+profile at a time. Without a table, use the largest model that fits. Then a measured load + generation self-test must pass before the model is
 marked active. Quantization, context size, GPU offload and thermals can move a device up or
 down; acceptance numbers from real devices (starting with the owner's phone) go into the
 AIFT-Forge device matrix.
@@ -232,62 +243,186 @@ Apple Silicon uses Metal in a later runtime build (planned target `macos-arm64`)
 `schtasks /SC ONLOGON /RL LIMITED` (no admin, no LocalSystem). A proper Windows service via an
 MSI/MSIX installer is planned (`windows-x64` runtime target not yet built).
 
-## 8. Local API and desktop connection
+## 8. Gateway contract — `aetherion-gateway/1` (authoritative)
 
-Two loopback listeners:
+This section is the normative contract that desktop connectors (www PR #69 `/os/`, the Android
+WebView and native shells) implement against. The implementation is
+`runtime/bootstrap/aetherion_bootstrap/gateway.py` in AIFT-Runtime PR #22. Its tests are
+`tests/test_aetherion_bootstrap.py::GatewayTests` and `tests/test_aetherion_editions.py`
+(`StatusAcceptanceTests`, `OriginPolicyTests`). If the code and this section disagree, that is a
+bug; fix whichever one is wrong in the same PR.
+
+### 8.1 Listeners and ports
 
 | Listener | Address | Who may call | Auth |
 | --- | --- | --- | --- |
-| llama-server | `127.0.0.1:18080` | the gateway only | API key file; CORS `localhost` (browser cross-origin reads rejected) |
-| **Gateway** | `127.0.0.1:8796` | desktop (browser/WebView), CLI, native shell | bearer token |
+| llama-server | `127.0.0.1:18080` | the gateway only | API key file. CORS is `localhost`, so browser cross-origin reads are rejected |
+| **Gateway** | `http://127.0.0.1:8796` | desktop (browser/WebView), CLI, native shell | bearer token |
 
-Gateway rules (`gateway.py`): bind `127.0.0.1` only; `Host` must be `127.0.0.1:8796` or
-`localhost:8796` (421 otherwise, DNS-rebinding defence); `Origin`, when present, must exactly
-match the allowlist (403, no CORS headers otherwise; the echoed value is the canonical allowlist
-entry); allowlist entries must be `https://…` (or
-loopback for development) and `*` is rejected at startup; default allowlist
-`https://aifreedomtrust.com`, `https://www.aifreedomtrust.com`; previews are added explicitly
-(`--allow-origin` or `gateway.json`). Body ≤ 1 MiB with exactly one ASCII-decimal
-`Content-Length` and no `Transfer-Encoding`; JSON object bodies only; `max_tokens` must be a positive
-integer (capped, default 1024) and `stream` a boolean. Pairing is bounded (≤ 64 pending, ≤ 128 active
-sessions, one `pair/start` per 2 s → 429 with `Retry-After`). Hardening from PR #23, folded into #22.
+* The gateway binds `127.0.0.1` only and refuses any other bind address.
+* Port `8796` is fixed for `aetherion-gateway/1`. Port `8794` belongs to the owner's existing
+  `aiftd`/companion (PR #69 `aift-companion/0.1`). `8787`/`8788` are the Federation Console, and
+  `8080` is the legacy Aetherion. The gateway never binds any of them.
+* Connectors call `http://127.0.0.1:8796`. `localhost:8796` is also accepted as a Host.
 
-Endpoints:
+### 8.2 Request rules (every request, checked in this order)
 
-| Method + path | Auth | Purpose |
+1. **Host.** It must be exactly `127.0.0.1:8796` or `localhost:8796`. Otherwise the gateway
+   returns `421 host_not_allowed` and closes the connection, as a DNS-rebinding defence.
+2. **Origin.** If the header is present, it must be allowlisted (§8.3). Otherwise the gateway
+   returns `403 origin_not_allowed` with **no** CORS headers and closes the connection. Requests
+   with no `Origin` header (CLI, native shells) pass this step, but browser session tokens never
+   work without their Origin.
+3. **Body** (POST). It needs exactly one `Content-Length`, made of ASCII digits (at most 10),
+   and at most 1 MiB. `Transfer-Encoding` is not supported. The body must be complete and be a
+   JSON **object** (an empty body counts as `{}`). Otherwise: `400 invalid_request`.
+
+Every response carries `Content-Type: application/json` (or `text/event-stream` for streams) and
+`Cache-Control: no-store`. Gateway-generated JSON also carries `X-Content-Type-Options: nosniff`. For an allowlisted Origin it also carries `Access-Control-Allow-Origin: <that exact origin>`
+and `Vary: Origin`. The value comes from the allowlist, never copied from the request.
+`Access-Control-Allow-Credentials` is never sent: auth is a bearer header, not cookies.
+
+### 8.3 Origin allowlist
+
+* **Always allowed (built in):** `https://aifreedomtrust.com` and `https://www.aifreedomtrust.com`.
+  Extra origins are *added*; they never replace these. `--no-default-origins` exists for
+  development only.
+* **Extra exact origins:** add them with `serve --allow-origin https://host` (repeatable) or
+  `$AETHERION_HOME/gateway.json` `{"allowed_origins": ["https://…"]}`. Entries must be `https://…`
+  (or `http://127.0.0.1…` / `http://localhost…` for local development), with no `*` and no
+  trailing slash. Matching is exact on scheme, host and port. Anything else is refused at startup.
+* **Cloudflare Pages previews (`*.aifreedomtrust.pages.dev`).** There are no wildcards by
+  default. Preferred: allow the exact preview origin you are testing, e.g.
+  `--allow-origin https://<branch>.aifreedomtrust.pages.dev`. If the owner explicitly wants every
+  preview of the project, configure the pattern explicitly with
+  `serve --allow-origin-pattern 'https://*.aifreedomtrust.pages.dev'` or
+  `gateway.json {"allowed_origin_patterns": ["https://*.aifreedomtrust.pages.dev"]}`. Pattern rules:
+  * The `*` matches exactly **one** DNS label (`[a-z0-9]`, inner `-`, ≤ 63 chars, lowercase): `https://<label>.aifreedomtrust.pages.dev`.
+  * Rejected: nested labels (`a.b.…`), `http`, ports, and look-alikes such as `….pages.dev.evil.example`.
+  * The gateway refuses bare shared suffixes as patterns: `pages.dev`, `workers.dev`, `github.io`,
+    `netlify.app`, `vercel.app`, `web.app`, `firebaseapp.com`.
+  * A matched preview origin gets its own pairing and its own session token, bound to that
+    exact origin. A token from `pr-1.aifreedomtrust.pages.dev` does not work from `pr-2…`.
+  * Risk to accept when enabling the pattern: every preview deployment of the Pages project
+    (including any branch build) can *ask* to pair. Pairing still needs the code shown on the
+    device.
+* The `/os/` CSP must include `connect-src http://127.0.0.1:8796`.
+
+### 8.4 Endpoints
+
+| Method + path | Auth | Request | Success response |
+| --- | --- | --- | --- |
+| `OPTIONS *` | none | CORS preflight | `204`. For an allowlisted Origin: `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, `Access-Control-Max-Age: 600`, and `Access-Control-Allow-Private-Network: true` if the request carried `Access-Control-Request-Private-Network: true` |
+| `GET /aetherion/v1/status` | optional bearer | — | `200` status object (§8.5) |
+| `POST /aetherion/v1/pair/start` | none; **Origin required** | `{}` | `200 {"pairing_id": "<16 chars>", "expires_in": 120}` |
+| `POST /aetherion/v1/pair/complete` | pairing code | `{"pairing_id": "…", "code": "<6 ASCII digits>"}` | `200 {"token": "<43 chars>", "expires_in": 2592000}` |
+| `DELETE /aetherion/v1/pair` | session bearer, same Origin | — | `204`, empty body; the session is revoked |
+| `GET /v1/models` | bearer | — | proxied llama-server JSON (OpenAI list shape; model id `aetherion`) |
+| `POST /v1/chat/completions` | bearer | OpenAI chat body | proxied llama-server JSON, or SSE when `stream: true` (§8.7) |
+
+Any other path returns `404 not_found`. `/v1/*` paths are checked for auth after the path, so
+unknown `/v1/*` paths also return `404`.
+
+### 8.5 Status object
+
+```json
+{"service": "aetherion-gateway", "protocol": "aetherion-gateway/1", "version": "0.1.0",
+ "state": "ready", "health": true, "accepted": true, "edition": "community",
+ "authorized": false, "pairing": "code-confirmation"}
+```
+
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `GET /aetherion/v1/status` | none (allowlisted origin) | `{service, protocol: "aetherion-gateway/1", version, state, health, accepted, edition, authorized, pairing}`. `state` is `ready` (upstream healthy **and** accepted: model SHA re-verified, listed and self-test passed), `live` (healthy, not accepted) or `offline`. No device details |
-| `DELETE /aetherion/v1/pair` | session bearer | revokes that browser session (origin-bound) |
-| `POST /aetherion/v1/pair/start` | none (allowlisted origin) | creates a 6-digit code shown **on the device** (console/notification), valid 120 s |
-| `POST /aetherion/v1/pair/complete` | code | `{pairing_id, code}` → session token bound to that origin (30 days); 5 attempts, single use |
-| `GET /v1/models` | bearer | proxied |
-| `POST /v1/chat/completions` | bearer | proxied, `stream:true` supported |
+| `protocol` | string | `aetherion-gateway/1`. Connectors must check it, and treat an unknown major version as incompatible |
+| `state` | `"ready"` \| `"live"` \| `"offline"` | `ready` = `health` and `accepted`. `live` = upstream healthy but not accepted. `offline` = upstream unreachable. **Show "online" only for `ready`.** |
+| `health` | bool | llama-server `/health` returned 200 just now (2 s probe) |
+| `accepted` | bool | at startup the installed model's SHA-256 matched the record, the authenticated model listing succeeded, and a real self-test generation passed |
+| `edition` | `"community"` \| `"research"` \| `null` | edition of the running model. `research` means non-commercial research/evaluation use only, and the UI must show that notice |
+| `authorized` | bool | the presented bearer is valid **for this Origin** |
+| `pairing` | string | `code-confirmation` (the only method in v1) |
 
-Tokens: the owner token in `run/gateway-token` (CLI, native shells) or per-origin session
-tokens from pairing. Session tokens are rejected from any other origin, and from requests with no Origin.
+No model file, device or path details are exposed.
 
-**Browser permission flow (public HTTPS page → loopback).** Chrome 142+ gates this with the
-**Local Network Access** permission `loopback-network` (the older Private Network Access
-preflight is deprecated; the gateway still answers `Access-Control-Allow-Private-Network: true`
-for allowlisted origins only, which is harmless for older Chromium/WebView builds). The desktop must:
+### 8.6 Pairing and tokens
 
-1. `navigator.permissions.query({name: "loopback-network"})` (catch unknown-name errors).
-2. If `granted` → connect. If `prompt` → show an explanation and connect **only from a user
-   gesture** ("Connect to Aetherion on this device"). If `denied` → show how to re-enable it in
+1. `POST /aetherion/v1/pair/start` with the page Origin. The device (console, notification or
+   native UI) shows a 6-digit code valid for **120 s**. The page never sees the code.
+2. The user types the code into the page, which sends `POST /aetherion/v1/pair/complete` from
+   the **same Origin**. The code allows **5 attempts**, and a pairing is single-use. On
+   success the page gets a session token valid for **30 days**, bound to that exact Origin.
+   Keep it in that origin's storage and send `Authorization: Bearer <token>`.
+3. Limits: one `pair/start` per Origin every **2 s**, at most **64** pending pairings and
+   **128** active sessions. Over a limit, `pair/start` returns
+   `429 pairing_rate_limited` with `Retry-After: 2`. When session capacity is full,
+   `pair/complete` returns `403 pairing_failed`.
+4. `DELETE /aetherion/v1/pair` revokes the presented session, and only from its own Origin.
+   Sessions are held in memory, so restarting the gateway revokes all of them. The page then
+   gets `401` and must pair again.
+5. The **owner token** (`$AETHERION_HOME/run/gateway-token`, 0600; it persists across restarts, and deleting the file before `serve` rotates it) is for
+   the CLI and native shells, and works with or without an Origin. A web page must never
+   receive it. The Android WebView may receive it only through a bridge restricted to the
+   bundled origin.
+
+### 8.7 Generation and streaming
+
+* `max_tokens` (or `max_completion_tokens`) must be a positive integer and is capped at 1024 by
+  default. `stream` must be a boolean. Otherwise the gateway returns
+  `400 invalid_generation_options`. Other OpenAI fields pass through to llama-server unchanged.
+* **Non-stream:** the gateway relays llama-server's status and JSON body (up to 16 MiB).
+* **Stream (`stream: true`):** on upstream `200` the gateway returns `200`,
+  `Content-Type: text/event-stream` and `Connection: close`, then passes the SSE chunks
+  (`data: {…}` lines, OpenAI `chat.completion.chunk` deltas) through unchanged until
+  `data: [DONE]`. If upstream returns anything other than `200`, the gateway relays that status
+  as plain JSON, not SSE.
+* **Stop:** abort the fetch (`AbortController`); the gateway closes the upstream request.
+* **Truncation:** the gateway ends the stream without `[DONE]` when the total time budget runs
+  out or the upstream stalls past the idle limit (§9). Connectors must show a stream that ends
+  without `[DONE]` as **interrupted**, not complete.
+* **Timeouts** come from the measured tokens/second (§9). `504 runtime_timeout` means
+  llama-server did not answer within the first-token budget.
+
+### 8.8 Error codes
+
+Every gateway-generated error body is `{"error": "<human text>", "code": "<code>"}`. Match on
+`code`, never on `error` text.
+
+| HTTP | `code` | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | bad Content-Length, Transfer-Encoding, incomplete or non-object JSON, body > 1 MiB |
+| 400 | `invalid_generation_options` | `max_tokens` not a positive integer, or `stream` not a boolean |
+| 400 | `origin_required` | `pair/start` without an Origin header |
+| 401 | `unauthorized` | missing, invalid or expired bearer, or a session token used from another Origin (`WWW-Authenticate: Bearer` on `/v1/*`); also a failed `DELETE /pair` |
+| 403 | `origin_not_allowed` | Origin not allowlisted (no CORS headers, so a browser sees only a network error) |
+| 403 | `pairing_failed` | unknown, expired or used pairing, wrong code, attempts exhausted, Origin mismatch, or session capacity full |
+| 404 | `not_found` | unknown path |
+| 421 | `host_not_allowed` | Host is not `127.0.0.1:8796` / `localhost:8796` |
+| 429 | `pairing_rate_limited` | `pair/start` throttled (`Retry-After: 2`) |
+| 503 | `runtime_offline` | gateway is up but has no llama-server |
+| 504 | `runtime_timeout` | llama-server did not respond in time |
+| other | (llama-server body) | relayed llama-server statuses on `/v1/*` (e.g. 400 for a bad chat body) keep llama-server's OpenAI-style error JSON, which has no `code` from the gateway |
+
+A browser cannot read a `403 origin_not_allowed` (it has no CORS headers) or a failure blocked
+by Local Network Access. Treat a `TypeError` from fetch as "unreachable or not permitted" and
+go to the truthful offline state.
+
+### 8.9 Browser permission flow (public HTTPS page → loopback)
+
+Chrome 142+ gates this with the **Local Network Access** permission `loopback-network`. The
+older Private Network Access preflight is deprecated, but the gateway still answers it for
+allowlisted origins only, which is harmless for older Chromium/WebView builds. The desktop must:
+
+1. Call `navigator.permissions.query({name: "loopback-network"})` and catch unknown-name errors.
+2. If `granted`, connect. If `prompt`, show an explanation and connect **only from a user
+   gesture** ("Connect to Aetherion on this device"). If `denied`, show how to re-enable it in
    site settings and stay in the truthful offline mode.
 3. Use `fetch("http://127.0.0.1:8796/…", {targetAddressSpace: "loopback"})` (mixed-content exemption).
-4. First connection: `pair/start` → user reads the code on the device → `pair/complete` →
-   keep the session token in origin storage; send `Authorization: Bearer …`.
+4. `GET /aetherion/v1/status` → check `protocol`. If `authorized` is false: `pair/start`, the
+   user reads the code on the device, then `pair/complete`. Show "online" only for
+   `state == "ready"`.
 
-**Port note.** PR #69's desktop at `b92ca89` expects an `aift-companion/0.1` protocol on
-`127.0.0.1:8794`, and its comment says the owner's live `aiftd` already occupies 8794. The
-bootstrap gateway therefore stays on **8796** (`aetherion-gateway/1`). Converging the two protocols
-on 8796 is a decision listed in §13.
-
-Coordination with PR #69: today `docs/aift-os/runtime-app-contracts.md` §5 points the
-Aetherion panel at `http://127.0.0.1:8080`. The proposed change, for the Phase II worker to
-adopt in its own PR, is gateway `127.0.0.1:8796` with the flow above, keeping 8080 only as a
-legacy-detect fallback, and adding `http://127.0.0.1:8796` to the planned `/os/` CSP `connect-src`.
+**Coordination with PR #69.** The desktop at `b92ca89` expected `aift-companion/0.1` on
+`127.0.0.1:8794`. A separate worker is switching that connector to this contract on 8796.
+8080 stays a legacy-detect fallback only.
 
 ## 9. Streaming and adaptive timeouts
 
@@ -296,8 +431,8 @@ legacy-detect fallback, and adding `http://127.0.0.1:8796` to the planned `/os/`
 * After the self-test the measured tokens/second (llama.cpp `timings.predicted_per_second`) is
   stored. Per request: connect 5 s; first token `clamp(200/tps, 20–300 s)`; idle gap between
   stream chunks `clamp(20/tps, 15–120 s)`; total `clamp(1.5 × max_tokens/tps + 30, 60–1800 s)`.
-* Streaming passes SSE chunks through unchanged; the desktop shows tokens as they arrive and
-  offers Stop (closes the connection).
+* Streaming passes SSE chunks through unchanged (§8.7). The desktop shows tokens as they arrive
+  and offers Stop, which closes the connection. A stream that ends without `[DONE]` is shown as interrupted.
 
 ## 10. Updates and rollback
 
@@ -335,9 +470,11 @@ device"; Android/arm64 binaries are inspected, not executed, until a device run 
    Qwen2.5-3B stays an opt-in Research Edition (§2.1). Still open: (a) approve the
    third-party Olmo 3 7B GGUF for the advanced tier, or have CI produce our own attested
    conversion; (b) confirm OLMo 2 1B (vs Qwen2.5-1.5B) as the mobile default; (c) review the
-   `release_eligible` flags in the catalog.
+   `release_eligible` flags in the catalog. **(b) decided 2026-11-29:** OLMo 2 1B is the mobile
+   default; (a) not approved, so Olmo 3 7B stays ineligible.
 2. **Publishing:** whether to publish runtime draft releases (no weights) after review.
 3. **Signing:** GitHub artifact attestations are free and keyless; Android release signing
    needs an owner-held keystore (never in CI logs; GitHub encrypted secret or offline signing).
-4. **Gateway port** `8796` and the pairing UX for the desktop; convergence with PR #69's
-   `aift-companion/0.1` on 8794.
+4. **Gateway port:** `8796` (`aetherion-gateway/1`, §8) is being adopted by PR #69's
+   connector. Still open: whether to enable the `*.aifreedomtrust.pages.dev` preview pattern
+   (§8.3) or allow exact preview origins only.

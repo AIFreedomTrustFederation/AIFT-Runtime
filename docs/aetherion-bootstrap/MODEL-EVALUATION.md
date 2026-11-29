@@ -54,14 +54,19 @@ per-model `chat_template` override for this reason.
 Not measured: Android/ARM devices (no device run in this cycle), GPU offload, long-context
 quality, and multilingual or safety evaluation.
 
-## Recommendation (Community Edition defaults)
+## Community Edition defaults — approved and locked (owner, 2026-11-29)
+
+The owner approved the recommendation below without changes. It is locked in the catalog's
+`defaults` table (`runtime/bootstrap/manifests/aetherion-models.v1.json`) and enforced by
+`tests/test_aetherion_editions.py::LockedDefaultsTests`. **Olmo 3 7B was not approved**, so it
+stays `release_eligible: false` and cannot appear in a defaults table.
 
 | Profile (total RAM) | Default | Why |
 | --- | --- | --- |
 | lightweight (< 4 GB) | **Qwen2.5-0.5B-Instruct** | Only candidate under 600 MiB RSS, and fastest. Weakest on facts. |
 | mobile (4–8 GB) | **OLMo 2 0425 1B Instruct** | About 25% faster than Qwen 1.5B (29.9 vs 23.8 tok/s) at a similar footprint, with the same sanity score, and fully open data and training provenance. Its 4k context is the trade-off. |
 | standard (8–16 GB) | **Qwen2.5-1.5B-Instruct** | 32k context and multilingual. This box's installer picked it automatically. |
-| advanced+ (≥ 16 GB) | **Qwen2.5-1.5B-Instruct for now.** Proposed: Olmo 3 7B Instruct | Olmo 3 7B scored best among the Apache-2.0 models (10/12), but the only public GGUF is a third-party conversion that needs a template override. It is listed with `release_eligible: false` until the owner approves it, or until we produce our own attested conversion from `allenai/Olmo-3-7B-Instruct`. |
+| advanced+ (≥ 16 GB) | **Qwen2.5-1.5B-Instruct** until a 7B model is approved (Olmo 3 7B not approved) | Olmo 3 7B scored best among the Apache-2.0 models (10/12), but the only public GGUF is a third-party conversion that needs a template override. It is listed with `release_eligible: false` until the owner approves it, or until we produce our own attested conversion from `allenai/Olmo-3-7B-Instruct`. |
 
 The Research Edition (Qwen2.5-3B, 11/12, 11.9 tok/s) remains **opt-in only**: `--edition research
 --acknowledge-research-use`. It is non-commercial research/evaluation use only, and its LICENSE and NOTICE are installed beside the model.
