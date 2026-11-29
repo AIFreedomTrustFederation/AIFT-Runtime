@@ -297,6 +297,32 @@
           "pattern": "^[a-z0-9][a-z0-9_.-]{0,31}$",
           "description": "llama.cpp built-in template name; overrides a GGUF template the runtime cannot parse"
         },
+        "resources": {
+          "type": "object",
+          "description": "Resource-manager inputs (SPEC §14). Optional; without it the bootstrap uses conservative fallbacks.",
+          "properties": {
+            "kv_bytes_per_token": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "f16 K+V bytes per context token from the GGUF header geometry"
+            },
+            "context_max": {
+              "type": "integer",
+              "minimum": 256
+            },
+            "overhead_mib": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "measured runtime overhead: peak RSS - weights - KV"
+            },
+            "overhead_evidence": {
+              "type": "string"
+            },
+            "kv_basis": {
+              "type": "string"
+            }
+          }
+        },
         "record": {
           "$ref": "#/$defs/record"
         }

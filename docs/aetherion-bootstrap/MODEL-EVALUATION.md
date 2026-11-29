@@ -46,6 +46,27 @@ amiga."), backwards. Qwen 3B: backwards. Olmo 3 7B: logic ("No."), backwards.
 Bootstrap self-test (`install --verify`, default threads = all 8 cores, "Count from 1 to 20"):
 Qwen 1.5B 41.9 tok/s (38.7 tok/s on a later `serve` run); Qwen 0.5B 87.9 tok/s; Qwen 3B (Research) 19.4 tok/s. All passed.
 
+<a id="runtime-overhead"></a>
+### Runtime overhead and KV cache (input to the resource manager, SPEC §14)
+
+Overhead = peak RSS (`VmHWM`, above) − weights − KV cache at the benchmark context 2048, rounded
+up to whole MiB. KV bytes/token = `2 × block_count × head_count_kv × (embedding_length /
+head_count) × 2` (f16), read from each GGUF header. These are linux-x64 measurements (llama.cpp
+b12843, CPU), stored in the catalog `resources` block; the bootstrap prefers an overhead measured
+on the user's own device and multiplies catalog values by 1.25 otherwise. **They are not phone
+measurements.**
+
+| Model | Weights MiB | KV bytes/token | KV @2048 MiB | Peak RSS MiB | Overhead MiB | Context max |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5-0.5B | 469 | 12,288 | 24 | 597 | 104 | 32,768 |
+| OLMo 2 0425 1B | 893 | 131,072 | 256 | 1,758 | 610 | 4,096 |
+| Qwen2.5-1.5B | 1,066 | 28,672 | 56 | 1,806 | 684 | 32,768 |
+| Qwen2.5-3B (Research) | 2,008 | 36,864 | 72 | 3,437 | 1,358 | 32,768 |
+| Olmo 3 7B (not eligible) | 4,265 | 524,288 | 1,024 | 8,569 | 3,281 | 65,536 |
+
+Bootstrap measurement on the same box (2026-11-29, transactional `install --verify` of
+Qwen2.5-0.5B): measured overhead 101 MiB, 90.5 tok/s self-test.
+
 **Olmo 3 7B compatibility issue:** with its embedded chat template, `llama-server` b12843 fails to
 load it ("chat template parsing error … Unknown (built-in) filter 'tojson' for type
 Undefined"). It loads and answers correctly with `--chat-template chatml`. The manifest supports a

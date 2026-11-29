@@ -79,8 +79,9 @@ search across the organization. What exists: the AIFT-OS **Federation Console** 
 `mobox-uxi`, `cmd/aiftd`) on `127.0.0.1:8787`, and the separate AIFT-OS Console observation on
 `8788`. The mobox repository itself is an upstream-derived fork of `olegos2/mobox`
 (Wine/Box64 in Termux) with federation metadata only; it has no inference or HTTP service.
-Whatever listens on 8794 on the phone is device-local and undocumented; the bootstrap
-engine avoids 8794, 8787, 8788 and 8080.
+Whatever listens on 8794 on the phone is device-local and undocumented. Ports 8794, 8787,
+8788 and 8080 are reserved for the existing services until their replacements pass physical
+acceptance; the bootstrap engine never binds, stops or rebinds them (SPEC §8.1).
 
 **Update (2026-11-29, from PR #69 comments, read-only and not verified by me):** the desktop at `b92ca89`
 expects an `aift-companion/0.1` protocol on `127.0.0.1:8794`. The other assistant reports that

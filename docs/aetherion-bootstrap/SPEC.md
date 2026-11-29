@@ -86,7 +86,7 @@ its embedded template cannot be parsed by the pinned runtime.
 | --- | --- | --- |
 | **Community** (default) | Apache-2.0 (or MIT/BSD-3-Clause): Qwen2.5-0.5B/1.5B-Instruct, OLMo 2 0425 1B Instruct; Olmo 3 7B Instruct listed but not yet eligible | license must be permissive, permit commercial use and allow redistribution |
 | **Research** (opt-in) | Qwen2.5-3B-Instruct (current `aetherion.gguf` bytes) under the Qwen Research License | `--edition research --acknowledge-research-use`; non-commercial research/evaluation only; LICENSE + NOTICE + "Built with Qwen" attribution |
-| **Genesis** (future) | self-trained Aetherion weights | reserved; nothing installable yet |
+| **Genesis** (in development) | self-trained Aetherion weights | development authorized; nothing installable, release-eligible or default until verified with real evidence (§15.4) |
 
 Every model carries a `record` (schema in `release-manifest.schema.json`, enforced by
 `records.py`): `edition`; `origin` {repo, 40-hex `revision`, file}; `sha256` and `size` (must
@@ -199,7 +199,9 @@ installer may import it by copy (planned) instead of downloading 2 GB again.
 `runtimes/<version>-<target>/…`, `models/<sha256>.gguf`, `run/` (0700: `llama-api-key`,
 `gateway-token`, PID file; secrets 0600), `logs/`, `state.json`
 (`aift.aetherion.install-state.v1`: `current`, `previous`, last 20 events, measured
-tokens/second).
+tokens/second, and `measured_overhead_mib` per model SHA-256: peak RSS (`VmHWM`) minus weights
+minus KV cache, recorded after a real self-test on this device). `identity/` and `memory/` hold
+the identity layer (§15).
 
 ## 7. Service lifecycle
 
@@ -226,6 +228,8 @@ override host, CORS or auth.
 * The WebView desktop talks to the gateway on loopback with the owner token injected via a
   JavaScript bridge restricted to the bundled origin.
 * Acceptance device: the owner's phone (previous manual inference observation, DISCOVERY §2).
+* Release signing: owner-held key, CI wiring behind a disabled gate, unsigned/debug acceptance
+  first. See [ANDROID-SIGNING.md](ANDROID-SIGNING.md). No APK exists yet.
 
 ### 7.2 Linux — systemd user unit (template built, not installed)
 
@@ -260,9 +264,13 @@ bug; fix whichever one is wrong in the same PR.
 | **Gateway** | `http://127.0.0.1:8796` | desktop (browser/WebView), CLI, native shell | bearer token |
 
 * The gateway binds `127.0.0.1` only and refuses any other bind address.
-* Port `8796` is fixed for `aetherion-gateway/1`. Port `8794` belongs to the owner's existing
-  `aiftd`/companion (PR #69 `aift-companion/0.1`). `8787`/`8788` are the Federation Console, and
-  `8080` is the legacy Aetherion. The gateway never binds any of them.
+* Port `8796` is fixed for `aetherion-gateway/1`.
+* **Reserved ports.** `8080` (the existing Aetherion llama.cpp service), `8794` (the existing
+  MoBox/`aiftd` companion, PR #69 `aift-companion/0.1`), `8787` (Federation Console) and `8788`
+  (AIFT-OS Console) are **reserved for the existing services until their replacements pass
+  physical acceptance**. The bootstrap never binds, stops, restarts or rebinds them, and the CLI
+  refuses them as `--gateway-port`/`--upstream-port` (exit 2). Retiring any of them needs a recorded
+  physical acceptance of the replacement on the owner's device and a separate owner decision.
 * Connectors call `http://127.0.0.1:8796`. `localhost:8796` is also accepted as a Host.
 
 ### 8.2 Request rules (every request, checked in this order)
@@ -288,24 +296,24 @@ and `Vary: Origin`. The value comes from the allowlist, never copied from the re
   Extra origins are *added*; they never replace these. `--no-default-origins` exists for
   development only.
 * **Extra exact origins:** add them with `serve --allow-origin https://host` (repeatable) or
-  `$AETHERION_HOME/gateway.json` `{"allowed_origins": ["https://…"]}`. Entries must be `https://…`
-  (or `http://127.0.0.1…` / `http://localhost…` for local development), with no `*` and no
-  trailing slash. Matching is exact on scheme, host and port. Anything else is refused at startup.
-* **Cloudflare Pages previews (`*.aifreedomtrust.pages.dev`).** There are no wildcards by
-  default. Preferred: allow the exact preview origin you are testing, e.g.
-  `--allow-origin https://<branch>.aifreedomtrust.pages.dev`. If the owner explicitly wants every
-  preview of the project, configure the pattern explicitly with
-  `serve --allow-origin-pattern 'https://*.aifreedomtrust.pages.dev'` or
-  `gateway.json {"allowed_origin_patterns": ["https://*.aifreedomtrust.pages.dev"]}`. Pattern rules:
-  * The `*` matches exactly **one** DNS label (`[a-z0-9]`, inner `-`, ≤ 63 chars, lowercase): `https://<label>.aifreedomtrust.pages.dev`.
-  * Rejected: nested labels (`a.b.…`), `http`, ports, and look-alikes such as `….pages.dev.evil.example`.
-  * The gateway refuses bare shared suffixes as patterns: `pages.dev`, `workers.dev`, `github.io`,
-    `netlify.app`, `vercel.app`, `web.app`, `firebaseapp.com`.
-  * A matched preview origin gets its own pairing and its own session token, bound to that
-    exact origin. A token from `pr-1.aifreedomtrust.pages.dev` does not work from `pr-2…`.
-  * Risk to accept when enabling the pattern: every preview deployment of the Pages project
-    (including any branch build) can *ask* to pair. Pairing still needs the code shown on the
-    device.
+  `$AETHERION_HOME/gateway.json` `{"allowed_origins": ["https://…"]}`. Each entry is parsed
+  strictly (`parse_origin`) and must already be in canonical form, otherwise startup fails:
+  * scheme `https`, or `http` only for `127.0.0.1`/`localhost` (local development);
+  * lowercase ASCII host made of valid DNS labels, or `127.0.0.1`/`localhost`; optional numeric
+    port 1–65535; nothing else;
+  * refused: `*` anywhere, userinfo (`user@`), any path (including a trailing `/`), query,
+    fragment, uppercase, non-ASCII/IDN, whitespace, and bad or empty ports.
+  Matching is an exact string match on the canonical origin.
+* **Wildcard and pattern origins are DISABLED (owner decision, 2026-11-29).** There is no pattern
+  option in code. `gateway.json` `allowed_origin_patterns` is **refused** at startup (not
+  silently ignored), and the former `--allow-origin-pattern` flag was removed.
+* **Previews (e.g. Cloudflare Pages `https://<branch>.aifreedomtrust.pages.dev`).** Allowed only as
+  exact HTTPS origins that the owner adds explicitly for the preview being tested
+  (`--allow-origin https://<branch>.aifreedomtrust.pages.dev`), with explicit user consent: the
+  preview still has to pair with the code shown on the device (§8.6), it receives its own token
+  bound to that exact origin (a token from `pr-1…` does not work from `pr-2…`), and the token is
+  revocable (`DELETE /aetherion/v1/pair`, or a gateway restart revokes all sessions). Remove the
+  origin when the preview is done.
 * The `/os/` CSP must include `connect-src http://127.0.0.1:8796`.
 
 ### 8.4 Endpoints
@@ -334,7 +342,7 @@ unknown `/v1/*` paths also return `404`.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `protocol` | string | `aetherion-gateway/1`. Connectors must check it, and treat an unknown major version as incompatible |
-| `state` | `"ready"` \| `"live"` \| `"offline"` | `ready` = `health` and `accepted`. `live` = upstream healthy but not accepted. `offline` = upstream unreachable. **Show "online" only for `ready`.** |
+| `state` | `"ready"` \| `"live"` \| `"idle"` \| `"offline"` | `ready` = `health` and `accepted`. `live` = upstream healthy but not accepted. `idle` = the model was unloaded after inactivity (`serve --idle-unload-minutes`); the next authorized `/v1/*` request reloads it (SHA-256, admission and self-test re-run) and may take seconds. `offline` = upstream unreachable. **Show "online" only for `ready`; show `idle` as "sleeping, wakes on first message".** |
 | `health` | bool | llama-server `/health` returned 200 just now (2 s probe) |
 | `accepted` | bool | at startup the installed model's SHA-256 matched the record, the authenticated model listing succeeded, and a real self-test generation passed |
 | `edition` | `"community"` \| `"research"` \| `null` | edition of the running model. `research` means non-commercial research/evaluation use only, and the UI must show that notice |
@@ -397,7 +405,8 @@ Every gateway-generated error body is `{"error": "<human text>", "code": "<code>
 | 404 | `not_found` | unknown path |
 | 421 | `host_not_allowed` | Host is not `127.0.0.1:8796` / `localhost:8796` |
 | 429 | `pairing_rate_limited` | `pair/start` throttled (`Retry-After: 2`) |
-| 503 | `runtime_offline` | gateway is up but has no llama-server |
+| 503 | `runtime_offline` | gateway is up but has no llama-server (or an idle reload failed) |
+| 503 | `insufficient_resources` | an idle reload was refused by launch admission (§14): not enough available memory now |
 | 504 | `runtime_timeout` | llama-server did not respond in time |
 | other | (llama-server body) | relayed llama-server statuses on `/v1/*` (e.g. 400 for a bad chat body) keep llama-server's OpenAI-style error JSON, which has no `code` from the gateway |
 
@@ -422,7 +431,8 @@ allowlisted origins only, which is harmless for older Chromium/WebView builds. T
 
 **Coordination with PR #69.** The desktop at `b92ca89` expected `aift-companion/0.1` on
 `127.0.0.1:8794`. A separate worker is switching that connector to this contract on 8796.
-8080 stays a legacy-detect fallback only.
+The existing services on 8080 and 8794 are preserved (§8.1): 8080 stays a legacy-detect fallback
+and 8794 remains the companion until their replacements pass physical acceptance.
 
 ## 9. Streaming and adaptive timeouts
 
@@ -438,8 +448,11 @@ allowlisted origins only, which is harmless for older Chromium/WebView builds. T
 
 * Side-by-side install: new runtime directory + content-addressed model; `state.json` keeps
   `current` and `previous`.
-* `install --verify`: activate, start the new slot, run one real generation, stop. On failure
-  roll back automatically to `previous` (exit 7). `rollback` swaps manually.
+* `install --verify` is **transactional**: the candidate is started on a free ephemeral loopback
+  port with its own PID file (`llama-server-verify.pid`), next to (not instead of) a running
+  service, and must pass launch admission (§14) and one real generation. Only then is it
+  activated (`current` → `previous`). On failure nothing changes (exit 7). A running `serve`
+  picks up the new slot at its next (re)load. `rollback` swaps manually.
 * Update checks: fetch the newest **published** (never draft) release manifest for the channel;
   user consent before large downloads. Planned: staged rollout percentage, keep-N garbage
   collection of old runtimes/models, signed-manifest check before any update.
@@ -467,14 +480,109 @@ device"; Android/arm64 binaries are inspected, not executed, until a device run 
 ## 13. Decisions needed from the owner
 
 1. **Aetherion model license: decided (2026-11-29).** Default to Apache-2.0 Community models.
-   Qwen2.5-3B stays an opt-in Research Edition (§2.1). Still open: (a) approve the
-   third-party Olmo 3 7B GGUF for the advanced tier, or have CI produce our own attested
-   conversion; (b) confirm OLMo 2 1B (vs Qwen2.5-1.5B) as the mobile default; (c) review the
-   `release_eligible` flags in the catalog. **(b) decided 2026-11-29:** OLMo 2 1B is the mobile
-   default; (a) not approved, so Olmo 3 7B stays ineligible.
-2. **Publishing:** whether to publish runtime draft releases (no weights) after review.
-3. **Signing:** GitHub artifact attestations are free and keyless; Android release signing
-   needs an owner-held keystore (never in CI logs; GitHub encrypted secret or offline signing).
-4. **Gateway port:** `8796` (`aetherion-gateway/1`, §8) is being adopted by PR #69's
-   connector. Still open: whether to enable the `*.aifreedomtrust.pages.dev` preview pattern
-   (§8.3) or allow exact preview origins only.
+   Qwen2.5-3B stays an opt-in Research Edition (§2.1). OLMo 2 1B is the mobile default. The
+   third-party Olmo 3 7B GGUF is not approved, so it stays `release_eligible: false`.
+2. **Publishing:** draft-only bundle tooling exists (§16). Still open: whether to create a draft
+   release after review (the manual job needs the workflow on the default branch), and later
+   whether to publish it.
+3. **Signing:** GitHub artifact attestations are free and keyless. Android release signing: the
+   owner generates the key offline and decides on Play App Signing, secrets and enabling the gate
+   ([ANDROID-SIGNING.md](ANDROID-SIGNING.md)). Nothing is configured.
+4. **Preview origins: decided (2026-11-29).** Wildcards stay disabled; exact HTTPS preview origins
+   only (§8.3).
+5. **Reserved ports:** when to retire 8080/8794 after a replacement passes physical acceptance.
+6. **Constrained-device admission:** the conservative Android floor (2048 MiB available, ctx 512,
+   2 threads) blocks launches the measured estimate would admit (≈0.9 GiB for Qwen2.5-0.5B at
+   ctx 1024 on the 5628 MiB phone). Lower it only after a measured device run (§14).
+7. **Memory journal:** off by default. Whether the desktop may offer it (per-origin consent UI).
+8. **Genesis:** authorized for development; never release-eligible, a default or "ready" without
+   independently verified evidence (§15.4).
+
+## 14. Adaptive resource manager
+
+Implementation: `runtime/bootstrap/aetherion_bootstrap/resources.py` plus the launch policy in
+`manifest.launch_admission` (both in PR #22). Tests: `tests/test_aetherion_resources.py`.
+
+* **Selection starts from the catalog `defaults` table** for the edition and the *effective*
+  profile, then steps down. `--model` (named selection) goes through exactly the same edition,
+  licence, profile, RAM, disk, arch, context and memory checks; it never bypasses them.
+* **Estimate** (MiB) = weights + KV cache + runtime overhead.
+  * KV cache = `kv_bytes_per_token × ctx` with `kv_bytes_per_token = 2 × block_count ×
+    head_count_kv × (embedding_length / head_count) × 2` (f16 K and V), read from the GGUF headers
+    and stored per model in the catalog `resources` block.
+  * Overhead, first available: measured on this device × 1.10 → catalog evidence × 1.25 →
+    `0.8 × weights + 128` (conservative fallback). Catalog values are peak RSS measurements from
+    the linux-x64 evaluation box ([MODEL-EVALUATION.md](MODEL-EVALUATION.md#runtime-overhead)), not
+    phone measurements.
+* **Admission uses AVAILABLE memory, never total and never swap:** estimate ≤ available −
+  reserve, reserve = max(256 MiB, 5 % of total). Unknown available memory fails closed.
+  Context is halved (to a 1024 floor) before stepping down a model, unless `--ctx` requires a
+  minimum.
+* **Launch policy (conservative, from the :19 engine):** on Android, at least 2048 MiB available
+  (or model bytes + 1024 MiB, or the declared minimum, if higher), ctx ≤ 512 and ≤ 2 threads for
+  initial acceptance. **Both gates must pass at every launch**; the stricter one wins.
+* **Provisioning is separate from launch.** On Android, when nothing is launch-admissible now,
+  the smallest compatible default may be staged (`launch_admissible_now: false`) without starting.
+* **Thermal / battery** (sysfs `/sys/class/thermal`, `/sys/class/power_supply`, Termux
+  `termux-battery-status`): ≥ 75 °C hot → one profile down, half the threads; ≥ 85 °C critical →
+  lightweight only, quarter threads; discharging ≤ 30 % → one profile down; ≤ 15 % → lightweight
+  only. Missing sensors are reported as `unknown` and cause no penalty.
+* **Idle unload:** `serve --idle-unload-minutes N` (default 10 on Android, off elsewhere) stops
+  llama-server after N minutes with no request in flight; status becomes `idle`. The next
+  authorized request reloads it, re-checking SHA-256, admission (`503 insufficient_resources` if it
+  no longer fits) and the self-test.
+* **Switching** is transactional (§10).
+* Not done: GPU/VRAM accounting, macOS available-memory detection (launch deferred), live
+  pressure monitoring while a model is loaded.
+
+## 15. Model-agnostic identity, Fibonacci memory and Federation knowledge
+
+Implementation: `runtime/bootstrap/aetherion_bootstrap/identity.py` (PR #22), CLI
+`aetherion-bootstrap memory identity|stats|verify`. Tests: `tests/test_aetherion_identity.py`.
+
+### 15.1 What already existed (reused)
+
+| Existing design | Where | Reused as |
+| --- | --- | --- |
+| Fibonacci memory contract `aift.memory.fibonacci.v1` (roots/trunk/branches/leaves/flowers/fruits, boundaries 1, 2, 3, 5, 8 …, budget 34:21:13:21:8, context ladder 512 × F(n)) | AIFT-OS `docs/platform/fibonacci-intelligence-memory-training.md` (proposal, no implementation) | roots journal schema, boundaries and token budget |
+| UXI system prompt | AIFT-OS `internal/uxi/engine.go` | default charter text (adapted) |
+| Aetherion identity line | AIFT-Runtime `runtime/ai/chat.sh` | default charter text |
+| Federation knowledge index | mobox `federation/` manifest and knowledge base, mysterion seed | knowledge pointers (paths only; nothing is copied) |
+| Agent task/performance memory | AIFT-Runtime `runtime/core/install-aetherion-memory-v51/v65.sh` | not reused: it is task history in `$HOME/AIFT/registry`, not conversation memory |
+
+### 15.2 What is new
+
+* `identity/identity.json` (`aift.aetherion.identity.v1`): charter + knowledge pointers. It is
+  independent of the model weights, so it survives model swaps and rollbacks. The gateway
+  injects the charter only when a chat request has no system message (`--no-identity` disables).
+* `memory/<scope>/roots.jsonl` (`aift.memory.fibonacci.v1#root`): append-only, SHA-256
+  hash-chained, fsynced records of the last user turn and the reply, each with model provenance.
+  One scope per trust domain (one per paired origin, `local-owner` for the CLI/owner token).
+  `branches.json` marks Fibonacci boundaries as `unsummarized`.
+* **Off by default.** Enabled only by `serve --memory-journal` or `gateway.json`
+  `"memory_journal": true`. `memory verify` detects tampering (exit 8).
+
+### 15.3 Not done
+
+Summaries for trunk/branches/leaves, retrieval and injection of memory into prompts, a consent UI
+in the desktop, export/erase per scope, and training (fruits).
+
+### 15.4 Genesis
+
+Genesis model development is authorized. No Genesis model, weights or results exist in these PRs.
+A Genesis model can enter the catalog only with independently produced, verifiable evidence
+(provenance, licence, checksums, evaluation runs); until then it cannot be `release_eligible`, a
+catalog default, or shown as `ready` (manifest validation already requires `release_eligible`
+for defaults, and `ready` requires a real self-test of the installed bytes).
+
+## 16. Release bundle (draft only)
+
+* `third-party-notices.py` writes `THIRD-PARTY-NOTICES.txt` into every runtime archive: llama.cpp
+  and ggml, nlohmann/json, cpp-httplib, stb_image, miniaudio, sheredom/subprocess.h, xxHash, sha1,
+  sha256 and rotate-bits, with their licence texts. It fails if an expected component disappears.
+* `assemble-release-bundle.py` produces: archives + `.sha256`, `aetherion-release-manifest.json`
+  (runtimes only), `SHA256SUMS`, `LICENSE` (MIT), `NOTICE.md`, `THIRD-PARTY-NOTICES.txt`. It
+  refuses any `.gguf` name or GGUF magic, stray files and checksum mismatches. **No model weights.**
+* CI job "release bundle (dry run, no release)" assembles it on every build, attests the manifest
+  and `SHA256SUMS`, and uploads a workflow artifact. The manual `draft-release` job (dispatch only,
+  `--draft`) reuses the same assembler. Nothing is published.
