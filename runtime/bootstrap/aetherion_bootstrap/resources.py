@@ -174,19 +174,28 @@ def _ctx_options(model: dict, requested: int | None) -> list[int]:
     return out
 
 
-def check(model: dict, hw: dict, profile: str, requested_ctx: int | None, measured: dict | None) -> tuple[dict | None, str]:
-    """Static + dynamic fit of one model. Returns (estimate, reason)."""
+def static_check(model: dict, hw: dict, profile: str) -> str | None:
+    """Hardware compatibility that does not depend on current load. Returns a reason or None."""
     mh = model["min_hardware"]
     total = (hw.get("memory") or {}).get("total_mib")
-    avail = (hw.get("memory") or {}).get("available_mib")
     if manifest.PROFILE_ORDER.index(model["profile"]) > manifest.PROFILE_ORDER.index(profile):
-        return None, f"model profile {model['profile']} exceeds effective device profile {profile}"
+        return f"model profile {model['profile']} exceeds effective device profile {profile}"
     if total is None or mh["ram_mib"] > total:
-        return None, f"needs {mh['ram_mib']} MiB total RAM, device has {total}"
+        return f"needs {mh['ram_mib']} MiB total RAM, device has {total}"
     if hw.get("disk_free_mib") is not None and mh["disk_mib"] > hw["disk_free_mib"]:
-        return None, f"needs {mh['disk_mib']} MiB free disk, device has {hw['disk_free_mib']}"
+        return f"needs {mh['disk_mib']} MiB free disk, device has {hw['disk_free_mib']}"
     if mh.get("arch") and hw.get("arch") not in mh["arch"]:
-        return None, f"arch {hw.get('arch')} not in {mh['arch']}"
+        return f"arch {hw.get('arch')} not in {mh['arch']}"
+    return None
+
+
+def check(model: dict, hw: dict, profile: str, requested_ctx: int | None, measured: dict | None) -> tuple[dict | None, str]:
+    """Static + dynamic fit of one model. Returns (estimate, reason)."""
+    total = (hw.get("memory") or {}).get("total_mib")
+    avail = (hw.get("memory") or {}).get("available_mib")
+    why = static_check(model, hw, profile)
+    if why:
+        return None, why
     if avail is None:
         return None, "available RAM unknown: failing closed"
     options = _ctx_options(model, requested_ctx)
@@ -248,7 +257,21 @@ def choose(doc: dict, hw: dict, edition: str, *, model_id: str | None = None, re
             decision["rejected"].append({"id": m["id"], "reason": why})
             continue
         decision["model"], decision["estimate"] = m, est
+        decision["launch_admissible_now"] = True
         break
+    if decision["model"] is None and hw.get("os") == "android":
+        # Provisioning is separate from launch (see manifest.launch_admission): on a busy phone,
+        # stage the smallest statically compatible, licence-eligible candidate without starting it.
+        # Launch is re-admitted later against the memory available at that moment.
+        static = [m for m in candidates if records.eligible(m, edition, allow_file_urls)[0]
+                  and static_check(m, hw, profile) is None and _ctx_options(m, requested_ctx)]
+        if static:
+            m = min(static, key=lambda x: x["size"])
+            over = (measured or {}).get(m["sha256"])
+            decision["model"], decision["estimate"] = m, estimate(m, _ctx_options(m, requested_ctx)[-1], over)
+            decision["launch_admissible_now"] = False
+            decision["notes"] = list(decision["notes"]) + [
+                "staged only: not launch-admissible with the memory available now; start re-checks"]
     return decision
 
 
@@ -280,5 +303,5 @@ def peak_rss_mib(pid: int) -> int | None:
     return None
 
 
-__all__ = ["sense", "thermal_state", "battery_state", "estimate", "check", "choose", "admit",
+__all__ = ["sense", "thermal_state", "battery_state", "estimate", "check", "static_check", "choose", "admit",
            "measured_overhead", "peak_rss_mib", "threads_for", "effective_profile", "reserve_mib"]

@@ -206,6 +206,49 @@ class ChooseTests(unittest.TestCase):
         self.assertFalse(resources.admit(slot, hw(16000, None, "standard"), {})[0])
 
 
+class CombinedLaunchGateTests(unittest.TestCase):
+    """The :19 engine's conservative launch policy and the resource estimate are BOTH enforced."""
+
+    def setUp(self):
+        self.doc = manifest.load(str(CATALOG))
+        self.q05 = next(m for m in self.doc["models"] if m["id"] == "qwen2.5-0.5b-instruct-q4km")
+
+    def test_android_stages_without_launch_when_memory_is_short(self):
+        android = dict(hw(5628, 300, "mobile"), os="android")
+        d = resources.choose(self.doc, android, "community", sensors=NORMAL)
+        self.assertEqual(d["model"]["id"], "qwen2.5-0.5b-instruct-q4km")
+        self.assertFalse(d["launch_admissible_now"])
+        self.assertTrue(any("staged only" in n for n in d["notes"]))
+        self.assertIsNone(resources.choose(self.doc, hw(5628, 300, "mobile"), "community", sensors=NORMAL)["model"])
+        named = resources.choose(self.doc, android, "community", model_id="olmo-3-7b-instruct-q4km", sensors=NORMAL)
+        self.assertIsNone(named["model"])  # staging never relaxes licence/eligibility checks
+
+    def test_start_refuses_below_policy_floor_even_if_estimate_fits(self):
+        home = Path(tempfile.mkdtemp())
+        layout = install.Layout(home)
+        layout.ensure()
+        model = home / "m.gguf"
+        model.write_bytes(b"GGUF" + b"\0" * 60)
+        cur = {"model_path": str(model), "model_size": model.stat().st_size,
+               "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(), "ctx_size": 4096,
+               "min_ram_mib": 1024, "resources": self.q05["resources"], "runtime_bin": "/bin/false"}
+        args = cli.build_parser().parse_args(["start"])
+        orig_detect, orig_start = hardware.detect, cli.service.start
+        started = []
+        try:
+            cli.service.start = lambda *a, **k: started.append(k) or {"ready": True}
+            for avail, allowed in ((1667, False), (2048, True)):
+                hardware.detect = lambda _h, a=avail: dict(hw(5628, a, "mobile"), os="android")
+                res = cli._start_upstream(args, layout, cur)
+                self.assertEqual(bool(res.get("ready")), allowed, res)
+                self.assertEqual(res["launch_admission"]["required_mib"], 2048)
+        finally:
+            hardware.detect, cli.service.start = orig_detect, orig_start
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]["ctx_size"], 512)   # Android context cap for initial acceptance
+        self.assertLessEqual(started[0]["threads"], 2)
+
+
 class FakeRuntime:
     def __init__(self, ok=True):
         self.loaded, self.ok, self.loads, self.unloads = True, ok, 0, 0

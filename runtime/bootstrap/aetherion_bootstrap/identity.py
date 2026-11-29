@@ -102,7 +102,7 @@ class IdentityLayer:
         self.journal_enabled = journal
         self.inject = inject
         self.model_info = model_info or (lambda: {})
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # re-entrant: append_turn holds it across both records
         self.identity = self._load_or_create_identity()
 
     # --- identity -------------------------------------------------------------------------------
@@ -159,6 +159,14 @@ class IdentityLayer:
             return 0, GENESIS_HASH
         rec = json.loads(last)
         return rec["seq"], rec["hash"]
+
+    def append_turn(self, origin: str | None, user: str | None, reply: str | None) -> None:
+        """Append a user turn and its reply adjacently, even with concurrent requests."""
+        with self._lock:
+            if user:
+                self.append(origin, "user", user)
+            if reply:
+                self.append(origin, "assistant", reply)
 
     def append(self, origin: str | None, role: str, content: str, session: str | None = None) -> dict | None:
         if not self.journal_enabled:

@@ -142,6 +142,20 @@ class ManifestTests(unittest.TestCase):
             with self.subTest(i=i), self.assertRaises(manifest.ManifestError):
                 manifest.validate(d)
 
+    def test_android_launch_admission_real_device_samples(self):
+        model = model_entry(size=491400032, context_default=4096,
+                            min_hardware={"ram_mib": 1024, "disk_mib": 600})
+        for available in (1358, 1568, 1667, 1914, 2047, 2048):
+            hw = {"os": "android", "memory": {"total_mib": 5628, "available_mib": available}}
+            result = manifest.launch_admission(model, hw)
+            self.assertEqual(result["allowed"], available >= 2048)
+            self.assertEqual(result["required_mib"], 2048)
+            self.assertEqual(result["context"], 512)
+            self.assertEqual(result["default_threads"], 2)
+        self.assertFalse(manifest.launch_admission(model, {"os": "android", "memory": {}})["allowed"])
+        self.assertFalse(manifest.launch_admission(model, {"os": "android", "memory":
+                         {"total_mib": 5628, "available_mib": 6000}})["allowed"])
+
     def test_file_urls_only_when_allowed(self):
         d = doc(models=[model_entry(urls=["file:///tmp/m.gguf"])])
         self.assertTrue(manifest.validate(d, allow_file_urls=True))
@@ -157,7 +171,8 @@ class ManifestTests(unittest.TestCase):
         hw_small = dict(hw, memory={"total_mib": 2000}, profile="lightweight")
         self.assertEqual(manifest.pick_model(d, hw_small)["id"], "small")
         self.assertIsNone(manifest.pick_model(d, dict(hw, disk_free_mib=1)))
-        self.assertEqual(manifest.pick_model(d, hw, "big")["id"], "big")
+        self.assertIsNone(manifest.pick_model(d, hw, "big"))
+        self.assertIsNone(manifest.pick_model(d, dict(hw, disk_free_mib=1), "small"))
         self.assertEqual(manifest.pick_runtime(d, "linux-x64")["target"], "linux-x64")
         self.assertIsNone(manifest.pick_runtime(d, "android-arm64"))
 

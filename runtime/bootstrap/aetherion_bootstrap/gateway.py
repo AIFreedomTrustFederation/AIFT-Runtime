@@ -413,10 +413,10 @@ def make_handler(state: GatewayState):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
+                if resp.status == 200:  # journal before replying so sequential clients see ordered turns
+                    self._journal(origin, body, data, stream=False)
                 self.end_headers()
                 self.wfile.write(data)
-                if resp.status == 200:
-                    self._journal(origin, body, data, stream=False)
                 return
             self.send_response(resp.status)
             self._cors(origin)
@@ -456,10 +456,7 @@ def make_handler(state: GatewayState):
                          if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)), None)
             reply = extract_reply(data, stream)
             try:
-                if user:
-                    mem.append(origin, "user", user["content"])
-                if reply:
-                    mem.append(origin, "assistant", reply)
+                mem.append_turn(origin, user["content"] if user else None, reply)
             except OSError as exc:  # never fail the user's request because the journal is unavailable
                 state.announce(f"[aetherion] memory journal write failed: {exc}")
 

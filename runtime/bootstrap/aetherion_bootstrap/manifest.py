@@ -205,8 +205,6 @@ def pick_model(doc: dict, hardware: dict, model_id: str | None = None, edition: 
     eligible. Only editions without a defaults table fall back to the largest model that fits.
     """
     models = doc.get("models", []) if edition is None else edition_models(doc, edition, allow_file_urls)[0]
-    if model_id:
-        return next((m for m in models if m["id"] == model_id), None)
     total = (hardware.get("memory") or {}).get("total_mib") or 0
     disk = hardware.get("disk_free_mib")
     arch = hardware.get("arch")
@@ -222,14 +220,54 @@ def pick_model(doc: dict, hardware: dict, model_id: str | None = None, edition: 
             return False
         return PROFILE_ORDER.index(m["profile"]) <= limit
 
+    if model_id:
+        return next((m for m in models if m["id"] == model_id and fits_device(m)), None)
+
     table = (doc.get("defaults") or {}).get(edition) if edition else None
     if table is not None:
         by_id = {m["id"]: m for m in models}
+        candidates = []
         for profile in reversed(PROFILE_ORDER[:limit + 1]):
             m = by_id.get(table.get(profile, ""))
-            if m is not None and fits_device(m):
-                return m
-        return None
+            if m is not None and fits_device(m) and m not in candidates:
+                candidates.append(m)
+        if hardware.get("os") == "android":
+            # Provisioning is safe even when inference must wait. Prefer the
+            # first launch-admissible default, else stage the smallest default.
+            for m in candidates:
+                if launch_admission(m, hardware)["allowed"]:
+                    return m
+            return min(candidates, key=lambda m: m["size"], default=None)
+        return candidates[0] if candidates else None
     fits = [m for m in models if fits_device(m)]
     fits.sort(key=lambda m: (PROFILE_ORDER.index(m["profile"]), m["size"]), reverse=True)
     return fits[0] if fits else None
+
+
+def launch_admission(model: dict, hardware: dict) -> dict:
+    """Conservative launch policy, not a measured model RAM requirement.
+
+    The Android 2 GiB floor preserves the physical acceptance gate. Do not
+    infer safety from total RAM or count swap as available physical memory.
+    """
+    mobile = hardware.get("os") == "android"
+    size = model.get("size", model.get("model_size"))
+    minimum = (model.get("min_hardware") or {}).get("ram_mib", model.get("min_ram_mib", 0))
+    available = (hardware.get("memory") or {}).get("available_mib")
+    total = (hardware.get("memory") or {}).get("total_mib")
+    context = model.get("context_default", model.get("ctx_size", 2048))
+    valid = (type(size) is int and size > 0 and type(minimum) is int and minimum >= 0
+             and type(context) is int and context > 0)
+    # Weight bytes plus provisional runtime/reserve margin; never a measured
+    # peak RSS claim. Android context remains bounded until device benchmarks.
+    required = max(2048 if mobile else 1024, minimum,
+                   (size + 1048575) // 1048576 + 1024) if valid else None
+    known = (type(available) is int and type(total) is int
+             and 0 <= available <= total and total > 0)
+    allowed = bool(valid and known and available >= required)
+    return {"allowed": allowed, "reason": ("admitted" if allowed else
+            "invalid_model_resource_metadata" if not valid else
+            "memory_unknown" if not known else "insufficient_available_memory"),
+            "available_mib": available, "required_mib": required,
+            "estimate_only": True, "context": min(context, 512) if mobile and valid else context,
+            "default_threads": 2 if mobile else None}

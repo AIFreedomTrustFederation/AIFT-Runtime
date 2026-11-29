@@ -62,7 +62,8 @@ def _plan(args, layout):
 
 def _decision_summary(decision: dict) -> dict:
     return {k: decision.get(k) for k in ("selection", "device_profile", "effective_profile", "notes", "sensors",
-                                         "memory", "reserve_mib", "estimate", "threads", "rejected")} | {
+                                         "memory", "reserve_mib", "estimate", "threads", "rejected",
+                                         "launch_admissible_now")} | {
         "model_id": decision["model"]["id"] if decision.get("model") else None}
 
 
@@ -79,6 +80,7 @@ def cmd_plan(args) -> int:
         "profile": hw["profile"], "runtime": rt and {k: rt[k] for k in ("target", "size", "sha256")},
         "model": model and {k: model.get(k) for k in ("id", "base_model", "quantization", "size", "sha256", "license")},
         "fits": bool(rt and model),
+        "launch_admission": manifest.launch_admission(model, hw) if model else None,
     })
     return 0 if (rt and model) else 3
 
@@ -131,8 +133,10 @@ def cmd_install(args) -> int:
             "runtime_bin": str(binary), "model_id": model["id"], "model_sha256": model["sha256"],
             "model_size": model["size"], "model_path": str(model_path),
             "ctx_size": args._decision["estimate"]["ctx_size"], "resources": model.get("resources"),
+            "min_ram_mib": model["min_hardware"]["ram_mib"],
             "resource_decision": _decision_summary(args._decision), "chat_template": model.get("chat_template")}
-    result = {"installed": slot, "runtime_download": ev_rt, "model_download": ev_model}
+    result = {"installed": slot, "runtime_download": ev_rt, "model_download": ev_model,
+              "launch_admission": manifest.launch_admission(slot, hardware.detect(layout.home))}
     if args.verify:
         # Transactional switch: verify the candidate on a separate free loopback port and pid file,
         # without touching a running service; activate ONLY after a real generation passes.
@@ -192,18 +196,31 @@ def _start_upstream(args, layout, cur, port=None, pid_name="llama-server.pid"):
             download.sha256_file(model_path) != cur["model_sha256"]:
         return {"ready": False, "reason": "installed model bytes do not match the recorded SHA-256", "model_verified": False}
     hw = hardware.detect(layout.home)
+    # Two independent gates, both must pass (the stricter one wins):
+    # 1. manifest.launch_admission: conservative engineering policy (Android 2048 MiB floor,
+    #    ctx <= 512, <= 2 threads) that preserves the physical acceptance gate.
+    # 2. resources.admit: weights + KV + measured/catalog overhead + reserve on AVAILABLE memory.
+    admission = manifest.launch_admission(cur, hw)
+    if not admission["allowed"]:
+        return {"ready": False, "reason": admission["reason"], "model_verified": True,
+                "launch_admission": admission}
     measured = install.read_state(layout).get("measured_overhead_mib") or {}
-    ok, reason, est = resources.admit(cur, hw, measured)
+    ok, reason, est = resources.admit(dict(cur, ctx_size=admission["context"]), hw, measured)
     if not ok:  # never start a model the device cannot hold next to the existing services
-        return {"ready": False, "reason": reason, "estimate": est, "model_verified": True}
+        return {"ready": False, "reason": reason, "estimate": est, "model_verified": True,
+                "launch_admission": admission}
     sensors = resources.sense()
     threads = args.threads or resources.threads_for(hw.get("cpu_count"), sensors)
+    cap = admission.get("default_threads")  # Android: 2 for initial acceptance
+    if cap:
+        threads = min(threads, cap) if threads else cap
     timeout = args.timeout or service.readiness_timeout(cur["model_size"], hw["memory"].get("total_mib"),
                                                         hw.get("cpu_count"))
     return service.start(Path(cur["runtime_bin"]), Path(cur["model_path"]), port,
                          layout.upstream_key, layout.logs / pid_name.replace(".pid", ".log"), layout.run / pid_name,
-                         timeout, ctx_size=cur.get("ctx_size", 2048), threads=threads,
-                         extra=["--chat-template", cur["chat_template"]] if cur.get("chat_template") else None) | {"model_verified": True}
+                         timeout, ctx_size=admission["context"], threads=threads,
+                         extra=["--chat-template", cur["chat_template"]] if cur.get("chat_template") else None) | {
+                             "model_verified": True, "launch_admission": admission, "estimate": est}
 
 
 def cmd_start(args) -> int:
