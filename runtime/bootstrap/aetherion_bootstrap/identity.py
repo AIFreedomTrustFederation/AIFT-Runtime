@@ -225,6 +225,65 @@ class IdentityLayer:
             prev = rec["hash"]
         return {"ok": True, "records": n, "head": prev}
 
+    def recall(self, origin: str | None, query: str) -> dict:
+        """Explicit, bounded recall of verified user statements in one trust domain.
+
+        Historical statements are not proof of current facts. No model summaries,
+        cross-origin search, disk writes, or network requests are performed.
+        """
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 256:
+            raise ValueError("recall query must contain 1–256 characters")
+        words = set(re.findall(r"\w+", query.casefold())) - {"the", "a", "an", "is", "of", "to", "what", "was"}
+        if not words:
+            raise ValueError("recall requires a meaningful search term")
+        scope = scope_for(origin)
+        roots = self.memory_dir / scope / "roots.jsonl"
+        result = {"scope": scope, "status": "empty", "records": 0, "matches": [],
+                  "note": "Historical user statements only; not independently verified facts."}
+        with self._lock:
+            try:
+                if roots.is_symlink() or roots.parent.is_symlink() or self.memory_dir.is_symlink():
+                    return {**result, "status": "unavailable"}
+                with roots.open("rb") as stream:
+                    raw = stream.read(4 * 1024 * 1024 + 1)
+            except FileNotFoundError:
+                return result
+            except OSError:
+                return {**result, "status": "unavailable"}
+            if len(raw) > 4 * 1024 * 1024:
+                return {**result, "status": "journal_limit"}
+            prev = GENESIS_HASH
+            best = []
+            try:
+                if raw and not raw.endswith(b"\n"):
+                    raise ValueError("incomplete journal")
+                for n, line in enumerate(raw.splitlines(), 1):
+                    rec = json.loads(line)
+                    content = rec["content"]
+                    if (rec["schema"] != SCHEMA_ROOT or rec["scope"] != scope or
+                            type(rec["seq"]) is not int or rec["seq"] != n or rec["prev"] != prev or
+                            not isinstance(content, str) or self._hash(rec) != rec["hash"] or
+                            hashlib.sha256(content.encode()).hexdigest() != rec["content_sha256"]):
+                        raise ValueError("invalid record")
+                    prev = rec["hash"]
+                    result["records"] = n
+                    if rec["role"] != "user":
+                        continue
+                    tokens = set(re.findall(r"\w+", content.casefold()))
+                    score = len(words & tokens)
+                    if score:
+                        # Select an excerpt near the first matching term.
+                        matches = [m for m in re.finditer(r"\w+", content)
+                                   if m.group().casefold() in words]
+                        start = max(0, matches[0].start() - 100)
+                        best.append((score, n, {"seq": n, "at": rec["at"], "hash": rec["hash"],
+                                                "excerpt": content[start:start+320],
+                                                "truncated": start > 0 or start+320 < len(content)}))
+                        best = sorted(best, key=lambda x: (x[0], x[1]), reverse=True)[:3]
+            except (ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+                return {**result, "status": "integrity_failed", "matches": []}
+            return {**result, "status": "verified", "head": prev, "matches": [x[2] for x in best]}
+
     def scopes(self) -> list[str]:
         if not self.memory_dir.exists():
             return []
