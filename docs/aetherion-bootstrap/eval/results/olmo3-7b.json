@@ -1,0 +1,101 @@
+{
+  "label": "olmo3-7b",
+  "model": "olmo3-7b.gguf",
+  "size": 4471601152,
+  "threads": 4,
+  "load_seconds": 5.0,
+  "rss_mib_loaded": 8281,
+  "peak_rss_mib": 8569,
+  "gen_tps_median": 5.78,
+  "gen_tps_min": 5.49,
+  "gen_tps_max": 6.02,
+  "prompt_tps_median": 26.3,
+  "quality_pass": 10,
+  "quality_total": 12,
+  "results": [
+    {
+      "id": "arith",
+      "pass": true,
+      "tokens": 2,
+      "seconds": 1.13,
+      "text": "391"
+    },
+    {
+      "id": "capital",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 1.12,
+      "text": "Canberra"
+    },
+    {
+      "id": "json",
+      "pass": true,
+      "tokens": 14,
+      "seconds": 3.39,
+      "text": "{\"name\": \"Aetherion\", \"local\": true}"
+    },
+    {
+      "id": "logic",
+      "pass": false,
+      "tokens": 3,
+      "seconds": 1.6,
+      "text": "No."
+    },
+    {
+      "id": "translate",
+      "pass": true,
+      "tokens": 8,
+      "seconds": 2.09,
+      "text": "Buenos d\u00edas, amigo."
+    },
+    {
+      "id": "code",
+      "pass": true,
+      "tokens": 12,
+      "seconds": 3.04,
+      "text": "def reverse_string(s):\n    return s[::-1]"
+    },
+    {
+      "id": "count",
+      "pass": true,
+      "tokens": 14,
+      "seconds": 3.25,
+      "text": "2, 3, 5, 7, 11"
+    },
+    {
+      "id": "speed",
+      "pass": true,
+      "tokens": 2,
+      "seconds": 1.34,
+      "text": "40"
+    },
+    {
+      "id": "compare",
+      "pass": true,
+      "tokens": 4,
+      "seconds": 1.58,
+      "text": "9.9"
+    },
+    {
+      "id": "planet",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 1.22,
+      "text": "Mercury"
+    },
+    {
+      "id": "backwards",
+      "pass": false,
+      "tokens": 3,
+      "seconds": 1.2,
+      "text": "local"
+    },
+    {
+      "id": "instruct",
+      "pass": true,
+      "tokens": 2,
+      "seconds": 0.98,
+      "text": "READY"
+    }
+  ]
+}

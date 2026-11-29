@@ -1,0 +1,101 @@
+{
+  "label": "qwen25-3b-research",
+  "model": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d.gguf",
+  "size": 2104932768,
+  "threads": 4,
+  "load_seconds": 2.0,
+  "rss_mib_loaded": 3411,
+  "peak_rss_mib": 3437,
+  "gen_tps_median": 11.92,
+  "gen_tps_min": 11.23,
+  "gen_tps_max": 12.56,
+  "prompt_tps_median": 66.4,
+  "quality_pass": 11,
+  "quality_total": 12,
+  "results": [
+    {
+      "id": "arith",
+      "pass": true,
+      "tokens": 4,
+      "seconds": 0.82,
+      "text": "391"
+    },
+    {
+      "id": "capital",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 0.47,
+      "text": "Canberra"
+    },
+    {
+      "id": "json",
+      "pass": true,
+      "tokens": 18,
+      "seconds": 1.95,
+      "text": "{\n  \"name\": \"Aetherion\",\n  \"local\": true\n}"
+    },
+    {
+      "id": "logic",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 0.73,
+      "text": "Yes."
+    },
+    {
+      "id": "translate",
+      "pass": true,
+      "tokens": 9,
+      "seconds": 1.02,
+      "text": "\u00a1Buenos d\u00edas, amigo."
+    },
+    {
+      "id": "code",
+      "pass": true,
+      "tokens": 16,
+      "seconds": 1.65,
+      "text": "```python\ndef reverse_string(s):\n    return s[::-1]\n```"
+    },
+    {
+      "id": "count",
+      "pass": true,
+      "tokens": 15,
+      "seconds": 1.49,
+      "text": "2, 3, 5, 7, 11"
+    },
+    {
+      "id": "speed",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 0.62,
+      "text": "40"
+    },
+    {
+      "id": "compare",
+      "pass": true,
+      "tokens": 4,
+      "seconds": 0.62,
+      "text": "9.9"
+    },
+    {
+      "id": "planet",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 0.43,
+      "text": "Mercury"
+    },
+    {
+      "id": "backwards",
+      "pass": false,
+      "tokens": 3,
+      "seconds": 0.45,
+      "text": "olac"
+    },
+    {
+      "id": "instruct",
+      "pass": true,
+      "tokens": 2,
+      "seconds": 0.35,
+      "text": "READY"
+    }
+  ]
+}
