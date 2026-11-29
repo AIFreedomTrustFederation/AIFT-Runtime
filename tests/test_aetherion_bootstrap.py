@@ -475,6 +475,54 @@ class GatewayTests(unittest.TestCase):
                            {"pairing_id": pairing_id, "code": code})
         self.assertEqual(resp.status, 403)
 
+    def test_pairing_rate_limit_and_revocation(self):
+        origin = {"Origin": self.ORIGIN}
+        resp, body = self.req("POST", "/aetherion/v1/pair/start", origin, {})
+        self.assertEqual(resp.status, 200)
+        pairing_id = json.loads(body)["pairing_id"]
+        code = self.codes[-1].split("Code: ")[1].split()[0]
+        resp, _ = self.req("POST", "/aetherion/v1/pair/start", origin, {})
+        self.assertEqual(resp.status, 429)
+        self.assertEqual(len(self.codes), 1)
+        resp, body = self.req("POST", "/aetherion/v1/pair/complete", origin,
+                              {"pairing_id": pairing_id, "code": code})
+        self.assertEqual(resp.status, 200)
+        token = json.loads(body)["token"]
+        auth = {"Authorization": f"Bearer {token}", **origin}
+        resp, _ = self.req("DELETE", "/aetherion/v1/pair", {"Authorization": f"Bearer {token}"})
+        self.assertEqual(resp.status, 401)
+        resp, _ = self.req("GET", "/v1/models", auth)
+        self.assertEqual(resp.status, 200)
+        resp, _ = self.req("DELETE", "/aetherion/v1/pair", auth)
+        self.assertEqual(resp.status, 204)
+        resp, _ = self.req("GET", "/v1/models", auth)
+        self.assertEqual(resp.status, 401)
+        resp, _ = self.req("DELETE", "/aetherion/v1/pair",
+                           {"Authorization": "Bearer owner", **origin})
+        self.assertEqual(resp.status, 401)
+
+    def test_invalid_generation_options_never_reach_provider(self):
+        auth = {"Authorization": "Bearer owner"}
+        for body in ([], {"max_tokens": -1}, {"max_tokens": True},
+                     {"max_tokens": "bad"}, {"max_tokens": 1.5},
+                     {"stream": "true"}):
+            with self.subTest(body=body):
+                resp, _ = self.req("POST", "/v1/chat/completions", auth, body)
+                self.assertEqual(resp.status, 400)
+        self.assertEqual(_FakeLlama.seen, [])
+
+    def test_negative_content_length_is_rejected(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.state.port, timeout=5)
+        try:
+            conn.request("POST", "/v1/chat/completions", headers={
+                "Content-Length": "-1", "Authorization": "Bearer owner"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 400)
+            resp.read()
+        finally:
+            conn.close()
+        self.assertEqual(_FakeLlama.seen, [])
+
     def test_streaming_passthrough(self):
         resp, body = self.req("POST", "/v1/chat/completions", {"Authorization": "Bearer owner"},
                               {"messages": [{"role": "user", "content": "hi"}], "stream": True})
