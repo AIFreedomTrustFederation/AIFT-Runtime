@@ -82,6 +82,11 @@ search across the organization. What exists: the AIFT-OS **Federation Console** 
 Whatever listens on 8794 on the phone is device-local and undocumented; the bootstrap
 engine avoids 8794, 8787, 8788 and 8080.
 
+**Update (2026-11-29, from PR #69 comments, read-only and not verified by me):** the desktop at `b92ca89`
+expects an `aift-companion/0.1` protocol on `127.0.0.1:8794`. The other assistant reports that
+the owner's live `aiftd` already occupies 8794, and that the phone's `:8080` llama.cpp produced
+`AIFT_READY` at about 0.31 tok/s. Neither claim was re-measured here. The gateway stays on 8796.
+
 ## 4. Release workflows and Android packaging
 
 | Repo | Workflow | What it does | Concern |
@@ -100,3 +105,20 @@ always-available inference service (see SPEC §7.1).
 No repository builds llama.cpp, packages it for Android, or produces signed/attested
 runtime artifacts. VPS `ops/aetherion/compose.yml` is a separate, digest-pinned Ollama
 candidate on `127.0.0.1:11434` for an operator-provisioned VPS (not deployed).
+
+## 5. Model license and artifact verification (2026-11-29)
+
+The license files and GGUF artifacts for the Community candidates were checked at pinned Hugging Face revisions. Full
+table and benchmark numbers: [`MODEL-EVALUATION.md`](MODEL-EVALUATION.md).
+
+* **Qwen2.5-0.5B / 1.5B-Instruct-GGUF (official `Qwen/…`):** each repo has an Apache-2.0
+  `LICENSE` (identical text, sha `832dd9e0…`). Q4_K_M files confirmed by GGUF header (`file_type` 15).
+* **OLMo 2 0425 1B Instruct GGUF (official `allenai/…`):** Apache-2.0 on the model card and the base model,
+  but there is no LICENSE file in the GGUF repo. The text is pinned to `allenai/OLMo` at a fixed commit. Ai2's
+  "intended for research and educational use" wording is responsible-use guidance, not a
+  license term.
+* **Olmo 3 7B Instruct:** there is no public official GGUF. The only usable Q4_K_M is the third-party
+  `lmstudio-community` conversion. Its embedded chat template fails to parse in llama.cpp b12843,
+  and it works with the `chatml` override. It is listed as `release_eligible: false`.
+* **Qwen2.5-3B-Instruct-GGUF:** its file is byte-identical (sha `626b4a66…c62d`) to the current
+  `aetherion.gguf`. Qwen Research License (non-commercial), now the opt-in Research Edition.

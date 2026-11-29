@@ -1,4 +1,4 @@
-# Aetherion Universal Intelligence Bootstrap Engine — specification v0.1
+# Aetherion Universal Intelligence Bootstrap Engine — specification v0.2
 
 **Status:** draft for owner review. First implementation slice: AIFT-Runtime PR
 `feat/aetherion-bootstrap-engine` (`runtime/bootstrap/`). Evidence for every statement about
@@ -16,9 +16,13 @@ local; there is no mandatory cloud inference, subscription or third-party AI key
 3. Every downloaded byte is checked against an exact size and SHA-256 from a release manifest before use.
 4. Browsers reach Aetherion only through the gateway: exact origin allowlist, bearer token, no wildcard CORS.
 5. Never report "online" or "installed" without evidence: readiness = `/health` ok **and** an
-   authenticated model listing; acceptance = one real generation.
+   authenticated model listing; acceptance = the installed model's SHA-256 re-verified at start **and**
+   one real generation. The gateway reports `ready` only when both hold (§8).
 6. Legacy installs are detected and reported, never modified or deleted.
 7. Model weights are not published until license and redistribution are confirmed and the owner approves.
+   Manifests point at upstream Hugging Face URLs pinned to a commit revision and SHA-256.
+8. No model is installed without a valid provenance/licensing record that is release-eligible for the
+   selected edition (§2.1).
 
 ## 1. Ownership
 
@@ -69,6 +73,49 @@ forbidden, unknown}; models must be GGUF with a quantization, profile and minimu
 runtime entrypoints must be relative paths inside the archive. A model whose license sets
 `requires_acceptance: true` is installed only with `--accept-license <id>` (UI: an explicit
 "I have read the license" step).
+
+Multiple manifests can be combined (`--manifest` is repeatable; duplicate model ids are rejected),
+so the runtime release manifest and the model catalog
+[`runtime/bootstrap/manifests/aetherion-models.v1.json`](../../runtime/bootstrap/manifests/aetherion-models.v1.json)
+are versioned separately. A model may set `chat_template` (a llama.cpp built-in template name) when
+its embedded template cannot be parsed by the pinned runtime.
+
+### 2.1 Editions and model records — `aift.aetherion.model-record.v1`
+
+| Edition | Models | Rules |
+| --- | --- | --- |
+| **Community** (default) | Apache-2.0 (or MIT/BSD-3-Clause): Qwen2.5-0.5B/1.5B-Instruct, OLMo 2 0425 1B Instruct; Olmo 3 7B Instruct listed but not yet eligible | license must be permissive, permit commercial use and allow redistribution |
+| **Research** (opt-in) | Qwen2.5-3B-Instruct (current `aetherion.gguf` bytes) under the Qwen Research License | `--edition research --acknowledge-research-use`; non-commercial research/evaluation only; LICENSE + NOTICE + "Built with Qwen" attribution |
+| **Genesis** (future) | self-trained Aetherion weights | reserved; nothing installable yet |
+
+Every model carries a `record` (schema in `release-manifest.schema.json`, enforced by
+`records.py`): `edition`; `origin` {repo, 40-hex `revision`, file}; `sha256` and `size` (must
+equal the artifact); `license` {id (must equal the artifact license id), url, `text_url`,
+`text_sha256`, `text_size`}; `permitted_purposes` ⊆ {commercial, research, evaluation,
+education, personal}; `redistribution_allowed`; `attribution` {notice_required, notice_text,
+display}; `training_provenance` {base_model, developer, data, card_url}; `modifications`
+[{by, change}]; `release_eligible`.
+
+Enforcement in `install`:
+
+1. Candidates are filtered to the selected edition. A model whose record is missing or invalid,
+   belongs to another edition, or has `release_eligible: false` is excluded. `plan` lists each
+   exclusion with its reason. If nothing fits, the exit code is 3 and the reasons are printed.
+2. `--edition research` without `--acknowledge-research-use` exits 4 and prints the
+   acknowledgement text: "I will use the Aetherion Research Edition only for non-commercial
+   research or evaluation, as its model license requires." The acknowledgement time is stored in
+   `state.json`. For research models, the acknowledgement also satisfies `requires_acceptance`.
+3. Hardware selection runs **within** the edition (largest profile that fits RAM, disk and arch).
+4. The license text is downloaded from `text_url`, checked against `text_sha256`/`text_size`, and
+   installed as `models/<sha>.LICENSE.txt`, with a generated `models/<sha>.NOTICE.txt`
+   containing origin, revision, SHA-256, license, purposes, attribution and modifications. A
+   mismatched license text aborts the install.
+5. A defence-in-depth eligibility check runs again just before activation. `serve` re-hashes the
+   model before starting it and refuses to start on a mismatch.
+
+The evaluation behind the Community defaults is in [`MODEL-EVALUATION.md`](MODEL-EVALUATION.md):
+lightweight → Qwen2.5-0.5B, mobile → OLMo 2 1B, standard → Qwen2.5-1.5B, advanced+ → Qwen2.5-1.5B
+until a 7B tier is approved.
 
 **Provenance and signatures.**
 
@@ -196,16 +243,21 @@ Two loopback listeners:
 
 Gateway rules (`gateway.py`): bind `127.0.0.1` only; `Host` must be `127.0.0.1:8796` or
 `localhost:8796` (421 otherwise, DNS-rebinding defence); `Origin`, when present, must exactly
-match the allowlist (403, no CORS headers otherwise); allowlist entries must be `https://…` (or
+match the allowlist (403, no CORS headers otherwise; the echoed value is the canonical allowlist
+entry); allowlist entries must be `https://…` (or
 loopback for development) and `*` is rejected at startup; default allowlist
 `https://aifreedomtrust.com`, `https://www.aifreedomtrust.com`; previews are added explicitly
-(`--allow-origin` or `gateway.json`). Body ≤ 1 MiB; `max_tokens` capped (default 1024).
+(`--allow-origin` or `gateway.json`). Body ≤ 1 MiB with exactly one ASCII-decimal
+`Content-Length` and no `Transfer-Encoding`; JSON object bodies only; `max_tokens` must be a positive
+integer (capped, default 1024) and `stream` a boolean. Pairing is bounded (≤ 64 pending, ≤ 128 active
+sessions, one `pair/start` per 2 s → 429 with `Retry-After`). Hardening from PR #23, folded into #22.
 
 Endpoints:
 
 | Method + path | Auth | Purpose |
 | --- | --- | --- |
-| `GET /aetherion/v1/status` | none (allowlisted origin) | `{service, version, state: ready/offline, authorized, pairing}`; no model or device details |
+| `GET /aetherion/v1/status` | none (allowlisted origin) | `{service, protocol: "aetherion-gateway/1", version, state, health, accepted, edition, authorized, pairing}`. `state` is `ready` (upstream healthy **and** accepted: model SHA re-verified, listed and self-test passed), `live` (healthy, not accepted) or `offline`. No device details |
+| `DELETE /aetherion/v1/pair` | session bearer | revokes that browser session (origin-bound) |
 | `POST /aetherion/v1/pair/start` | none (allowlisted origin) | creates a 6-digit code shown **on the device** (console/notification), valid 120 s |
 | `POST /aetherion/v1/pair/complete` | code | `{pairing_id, code}` → session token bound to that origin (30 days); 5 attempts, single use |
 | `GET /v1/models` | bearer | proxied |
@@ -226,6 +278,11 @@ for allowlisted origins only, which is harmless for older Chromium/WebView build
 3. Use `fetch("http://127.0.0.1:8796/…", {targetAddressSpace: "loopback"})` (mixed-content exemption).
 4. First connection: `pair/start` → user reads the code on the device → `pair/complete` →
    keep the session token in origin storage; send `Authorization: Bearer …`.
+
+**Port note.** PR #69's desktop at `b92ca89` expects an `aift-companion/0.1` protocol on
+`127.0.0.1:8794`, and its comment says the owner's live `aiftd` already occupies 8794. The
+bootstrap gateway therefore stays on **8796** (`aetherion-gateway/1`). Converging the two protocols
+on 8796 is a decision listed in §13.
 
 Coordination with PR #69: today `docs/aift-os/runtime-app-contracts.md` §5 points the
 Aetherion panel at `http://127.0.0.1:8080`. The proposed change, for the Phase II worker to
@@ -274,12 +331,13 @@ device"; Android/arm64 binaries are inspected, not executed, until a device run 
 
 ## 13. Decisions needed from the owner
 
-1. **Aetherion model license:** the current weights are unmodified Qwen2.5-3B-Instruct under the
-   Qwen Research License (non-commercial). Options: (a) keep for non-commercial research builds
-   and redistribute with the license + Notice; (b) switch the default to an Apache-2.0 model
-   (Qwen2.5-1.5B or 7B Instruct, or another permissive model) and keep 3B as an opt-in download
-   from Hugging Face; (c) request a commercial license from Alibaba Cloud.
+1. **Aetherion model license: decided (2026-11-29).** Default to Apache-2.0 Community models.
+   Qwen2.5-3B stays an opt-in Research Edition (§2.1). Still open: (a) approve the
+   third-party Olmo 3 7B GGUF for the advanced tier, or have CI produce our own attested
+   conversion; (b) confirm OLMo 2 1B (vs Qwen2.5-1.5B) as the mobile default; (c) review the
+   `release_eligible` flags in the catalog.
 2. **Publishing:** whether to publish runtime draft releases (no weights) after review.
 3. **Signing:** GitHub artifact attestations are free and keyless; Android release signing
    needs an owner-held keystore (never in CI logs; GitHub encrypted secret or offline signing).
-4. **Gateway port** `8796` and the pairing UX for the desktop.
+4. **Gateway port** `8796` and the pairing UX for the desktop; convergence with PR #69's
+   `aift-companion/0.1` on 8794.

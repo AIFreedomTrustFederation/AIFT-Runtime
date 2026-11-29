@@ -1,0 +1,101 @@
+{
+  "label": "qwen25-0.5b",
+  "model": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db.gguf",
+  "size": 491400032,
+  "threads": 4,
+  "load_seconds": 1.0,
+  "rss_mib_loaded": 586,
+  "peak_rss_mib": 597,
+  "gen_tps_median": 55.88,
+  "gen_tps_min": 51.14,
+  "gen_tps_max": 58.27,
+  "prompt_tps_median": 257.3,
+  "quality_pass": 8,
+  "quality_total": 12,
+  "results": [
+    {
+      "id": "arith",
+      "pass": true,
+      "tokens": 4,
+      "seconds": 0.25,
+      "text": "391"
+    },
+    {
+      "id": "capital",
+      "pass": false,
+      "tokens": 3,
+      "seconds": 0.12,
+      "text": "Sydney"
+    },
+    {
+      "id": "json",
+      "pass": true,
+      "tokens": 22,
+      "seconds": 0.51,
+      "text": "```json\n{\n  \"name\": \"Aetherion\",\n  \"local\": true\n}\n```"
+    },
+    {
+      "id": "logic",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 0.16,
+      "text": "Yes."
+    },
+    {
+      "id": "translate",
+      "pass": false,
+      "tokens": 7,
+      "seconds": 0.19,
+      "text": "\u00a1Good morning, amigo!"
+    },
+    {
+      "id": "code",
+      "pass": true,
+      "tokens": 16,
+      "seconds": 0.35,
+      "text": "```python\ndef reverse_string(s):\n    return s[::-1]\n```"
+    },
+    {
+      "id": "count",
+      "pass": true,
+      "tokens": 24,
+      "seconds": 0.47,
+      "text": "The first five prime numbers are 2, 3, 5, 7, and 11."
+    },
+    {
+      "id": "speed",
+      "pass": false,
+      "tokens": 3,
+      "seconds": 0.16,
+      "text": "12"
+    },
+    {
+      "id": "compare",
+      "pass": true,
+      "tokens": 4,
+      "seconds": 0.14,
+      "text": "9.9"
+    },
+    {
+      "id": "planet",
+      "pass": true,
+      "tokens": 3,
+      "seconds": 0.1,
+      "text": "Mercury"
+    },
+    {
+      "id": "backwards",
+      "pass": false,
+      "tokens": 3,
+      "seconds": 0.12,
+      "text": "localcba"
+    },
+    {
+      "id": "instruct",
+      "pass": true,
+      "tokens": 2,
+      "seconds": 0.09,
+      "text": "READY"
+    }
+  ]
+}
