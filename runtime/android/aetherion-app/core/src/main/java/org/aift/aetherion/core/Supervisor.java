@@ -174,6 +174,10 @@ public final class Supervisor {
         }
     }
 
+    public void validatePrompt(String prompt) {
+        NativeChat.request(prompt, cfg.ctx);
+    }
+
     public int promptBudget() {
         return NativeChat.promptBudget(cfg.ctx);
     }
