@@ -383,7 +383,7 @@ public final class AetherionService extends Service {
                 if (result.passed) {
                     STATUS.chatReply = result.text;
                     synchronized (CHAT_SESSION) {
-                        if (includeHistory && STATUS.chatUseContext) CHAT_SESSION.record(prompt, result.text);
+                        if (includeHistory && STATUS.chatUseContext) CHAT_SESSION.record(plan, prompt, result.text);
                     }
                     STATUS.tokensPerSecond = result.tokensPerSecond;
                     STATUS.promptTokensPerSecond = result.promptTokensPerSecond;

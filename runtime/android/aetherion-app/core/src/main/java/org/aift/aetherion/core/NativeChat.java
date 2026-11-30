@@ -35,9 +35,11 @@ public final class NativeChat {
     public static final class Plan {
         final String body;
         public final int includedPairs;
-        private Plan(String body, int includedPairs) {
+        final long generation;
+        private Plan(String body, int includedPairs, long generation) {
             this.body = body;
             this.includedPairs = includedPairs;
+            this.generation = generation;
         }
     }
 
@@ -54,20 +56,31 @@ public final class NativeChat {
     /** Complete successful exchanges only, bounded FIFO, never written to storage. */
     public static final class Session {
         private final Deque<Pair> pairs = new ArrayDeque<>();
+        // Advances on every clear: a reply planned before a clear never re-enters the session.
+        private long generation;
 
-        public synchronized void clear() { pairs.clear(); }
+        public synchronized void clear() { pairs.clear(); generation++; }
         public synchronized int size() { return pairs.size(); }
 
-        public synchronized void record(String user, String assistant) {
-            if (user == null || assistant == null || user.trim().isEmpty() || assistant.trim().isEmpty()) return;
+        /** Record a completed reply only if the session was not cleared after it was planned. */
+        public synchronized boolean record(Plan plan, String user, String assistant) {
+            if (plan == null || plan.generation != generation) return false;
+            return add(user, assistant);
+        }
+
+        public synchronized void record(String user, String assistant) { add(user, assistant); }
+
+        private boolean add(String user, String assistant) {
+            if (user == null || assistant == null || user.trim().isEmpty() || assistant.trim().isEmpty()) return false;
             Pair pair = new Pair(user, assistant);
             if (pair.cost > MAX_PAIR_BYTES) {
                 // Don't stitch a discontinuous older conversation across an omitted exchange.
                 clear();
-                return;
+                return false;
             }
             pairs.addLast(pair);
             while (pairs.size() > MAX_PAIRS) pairs.removeFirst();
+            return true;
         }
 
         public synchronized Plan plan(String prompt, int context, boolean includeHistory) {
@@ -92,7 +105,7 @@ public final class NativeChat {
             messages.append(message("user", prompt));
             int output = Math.min(128, context / 4);
             return new Plan("{\"model\":\"aetherion\",\"messages\":[" + messages
-                + "],\"max_tokens\":" + output + ",\"temperature\":0.7,\"stream\":false}", selected.size());
+                + "],\"max_tokens\":" + output + ",\"temperature\":0.7,\"stream\":false}", selected.size(), generation);
         }
     }
 
