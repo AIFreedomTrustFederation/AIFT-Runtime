@@ -328,6 +328,12 @@ public final class CoreTests {
             try {
                 Supervisor.SelfTest answer = s.chat("Hello from the native chat");
                 check(answer.passed && answer.text.contains("Fake reply"), "fixture response: " + answer.error);
+                NativeChat.Session session = new NativeChat.Session();
+                session.record("hello", answer.text);
+                NativeChat.Plan plan = s.planChat(session, "continue", true);
+                eq(1, plan.includedPairs, "fixture turn carries previous complete exchange");
+                Supervisor.SelfTest followUp = s.chat(plan);
+                check(followUp.passed, "multi-turn fixture response: " + followUp.error);
                 check(!s.chat("é".repeat(129)).passed, "oversized request refused");
                 check(!chat.maybeUnload(0, System.currentTimeMillis()), "active chat blocks idle unload");
             } finally {
