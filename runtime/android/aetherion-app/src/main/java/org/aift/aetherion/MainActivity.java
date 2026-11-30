@@ -11,6 +11,9 @@ import android.content.res.ColorStateList;
 import android.view.Gravity;
 import android.view.WindowInsets;
 import android.widget.Switch;
+import android.widget.EditText;
+import android.text.InputType;
+import android.text.InputFilter;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -34,6 +37,9 @@ public final class MainActivity extends Activity {
     private static final int INK = 0xFFF7F6FF, MUTED = 0xFFC1C5D4, SURFACE = 0xFF10131D;
     private TextView state, detail, reply, phaseLabel;
     private SpectralTreeView tree;
+    private EditText composer;
+    private Button sendChat, clearChat;
+    private TextView chatStatus, chatExchange;
     private boolean calm;
     private CheckBox license;
     private Model candidate;
@@ -103,7 +109,59 @@ public final class MainActivity extends Activity {
         runtime.addView(button("Stop / rest", SpectralPhase.REDSHIFT, v -> send(AetherionService.ACTION_STOP)));
 
         LinearLayout intelligence = panel(col, "INTELLIGENCE", SpectralPhase.BLUESHIFT);
-        intelligence.addView(text("Inference runs on this phone. No cloud AI is used.", 14));
+        intelligence.addView(text("Ask your local model. Each message is independent; no saved conversation or remote AI.", 14));
+        chatStatus = text("", 13);
+        chatStatus.setTextColor(MUTED);
+        chatStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        intelligence.addView(chatStatus);
+        chatExchange = text("", 15);
+        chatExchange.setTextIsSelectable(true);
+        intelligence.addView(chatExchange);
+        composer = new EditText(this);
+        composer.setTextColor(INK);
+        composer.setHintTextColor(MUTED);
+        composer.setHint("Enter a message");
+        composer.setTextSize(16);
+        composer.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        composer.setFilters(new InputFilter[]{new InputFilter.LengthFilter(1024)});
+        composer.setMinLines(2);
+        composer.setMaxLines(5);
+        composer.setPadding(dp(12), dp(10), dp(12), dp(10));
+        composer.setBackground(surface(0xFF1C2030, SpectralPhase.BLUESHIFT.pigment, 12));
+        composer.setContentDescription("Local message");
+        composer.setSaveEnabled(false);
+        intelligence.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        sendChat = button("Send to local model", SpectralPhase.BLUESHIFT, v -> {
+            String prompt = composer.getText().toString();
+            int size = prompt.getBytes(StandardCharsets.UTF_8).length;
+            int budget = AetherionService.STATUS.chatBudget;
+            if (prompt.trim().isEmpty()) {
+                composer.setError("Enter a message.");
+                return;
+            }
+            if (size > (budget > 0 ? budget : 1024)) {
+                composer.setError("Message is too long for the local context.");
+                return;
+            }
+            if (AetherionService.STATUS.chatBusy) return;
+            sendChat.setEnabled(false);
+            Intent request = new Intent(this, AetherionService.class).setAction(AetherionService.ACTION_CHAT)
+                .putExtra(AetherionService.EXTRA_PROMPT, prompt);
+            startForegroundService(request);
+            composer.setText("");
+        });
+        intelligence.addView(sendChat);
+        clearChat = button("Clear displayed exchange", SpectralPhase.INDIGO, v -> {
+            AetherionService.Status s = AetherionService.STATUS;
+            if (!s.chatBusy) {
+                s.chatPrompt = null;
+                s.chatReply = null;
+                s.chatError = null;
+                composer.setText("");
+                setIfChanged(chatExchange, "");
+            }
+        });
+        intelligence.addView(clearChat);
         intelligence.addView(button("Test local inference", SpectralPhase.BLUESHIFT, v -> send(AetherionService.ACTION_TEST)));
         reply = text("", 15);
         reply.setTextIsSelectable(true);
@@ -201,7 +259,15 @@ public final class MainActivity extends Activity {
                 .append(" s left)");
         }
         setIfChanged(detail, b.toString());
-        setIfChanged(reply, s.lastReply == null ? "No local test response yet." : "Last local reply: " + s.lastReply);
+        setIfChanged(reply, s.lastReply == null ? "No local test response yet." : "Last local test reply: " + s.lastReply);
+        sendChat.setEnabled(!s.chatBusy);
+        clearChat.setEnabled(!s.chatBusy);
+        setIfChanged(chatStatus, s.chatBusy ? "Local request in progress. Stop is queued until it returns."
+            : (s.chatBudget > 0 ? "Local prompt limit: " + s.chatBudget + " UTF-8 bytes." : "Set up a model first."));
+        String exchange = s.chatPrompt == null ? "" : "You\n" + s.chatPrompt;
+        if (s.chatReply != null) exchange += "\n\nAetherion\n" + s.chatReply;
+        if (s.chatError != null) exchange += "\n\nLocal request could not complete: " + s.chatError;
+        setIfChanged(chatExchange, exchange);
         ui.postDelayed(this::refresh, 1000);
     }
 
