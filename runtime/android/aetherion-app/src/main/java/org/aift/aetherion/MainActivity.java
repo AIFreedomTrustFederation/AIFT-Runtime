@@ -39,7 +39,7 @@ public final class MainActivity extends Activity {
     private SpectralTreeView tree;
     private EditText composer;
     private Switch sessionContext;
-    private Button sendChat, clearChat;
+    private Button sendChat, stopChat, clearChat;
     private TextView chatStatus, chatExchange;
     private boolean calm;
     private CheckBox license;
@@ -162,6 +162,12 @@ public final class MainActivity extends Activity {
             composer.setText("");
         });
         intelligence.addView(sendChat);
+        stopChat = button("Stop this reply", SpectralPhase.REDSHIFT, v -> {
+            if (!AetherionService.cancelChat(AetherionService.STATUS.chatRequestId)) stopChat.setEnabled(false);
+        });
+        stopChat.setContentDescription("Stop only the reply that is being generated now");
+        stopChat.setVisibility(View.GONE);
+        intelligence.addView(stopChat);
         clearChat = button("Clear exchange and session context", SpectralPhase.INDIGO, v -> {
             AetherionService.Status s = AetherionService.STATUS;
             if (!s.chatBusy) {
@@ -169,6 +175,7 @@ public final class MainActivity extends Activity {
                 s.chatPrompt = null;
                 s.chatReply = null;
                 s.chatError = null;
+                s.chatPhase = null;
                 composer.setText("");
                 setIfChanged(chatExchange, "");
             }
@@ -274,17 +281,30 @@ public final class MainActivity extends Activity {
         setIfChanged(detail, b.toString());
         setIfChanged(reply, s.lastReply == null ? "No local test response yet." : "Last local test reply: " + s.lastReply);
         sendChat.setEnabled(!s.chatBusy);
+        sendChat.setVisibility(s.chatBusy ? View.GONE : View.VISIBLE);
+        stopChat.setVisibility(s.chatBusy ? View.VISIBLE : View.GONE);
+        stopChat.setEnabled(s.chatBusy && !"stopping".equals(s.chatPhase));
         clearChat.setEnabled(!s.chatBusy);
         sessionContext.setEnabled(!s.chatBusy);
         if (sessionContext.isChecked() != s.chatUseContext) sessionContext.setChecked(s.chatUseContext);
-        setIfChanged(chatStatus, s.chatBusy ? "Local request in progress. Stop is queued until it returns."
+        setIfChanged(chatStatus, s.chatBusy ? phaseText(s.chatPhase) + " · Stop ends only this reply."
             : (s.chatBudget > 0 ? "Local prompt limit: " + s.chatBudget + " UTF-8 bytes." : "Set up a model first."));
         String exchange = s.chatPrompt == null ? "" : "You\n" + s.chatPrompt;
-        if (s.chatReply != null) exchange += "\n\nAetherion\n" + s.chatReply
+        if (s.chatReply != null) exchange += "\n\nAetherion" + (s.chatBusy ? " (generating…)" : "") + "\n" + s.chatReply
             + "\n\nPrevious complete exchanges included: " + s.chatIncludedPairs;
+        if (!s.chatBusy && s.chatPhase != null && !"complete".equals(s.chatPhase) && s.chatPrompt != null)
+            exchange += "\n\nReply " + s.chatPhase + (s.chatReply != null ? "; this partial reply is not added to session context." : ".");
         if (s.chatError != null) exchange += "\n\nLocal request could not complete: " + s.chatError;
         setIfChanged(chatExchange, exchange);
-        ui.postDelayed(this::refresh, 1000);
+        // Refresh often only while a reply is streaming; otherwise once a second to save battery.
+        ui.postDelayed(this::refresh, s.chatBusy ? 250 : 1000);
+    }
+
+    private static String phaseText(String phase) {
+        if ("queued".equals(phase)) return "Waiting to start locally";
+        if ("generating".equals(phase)) return "Generating locally";
+        if ("stopping".equals(phase)) return "Stopping this reply";
+        return "Local request in progress";
     }
 
     private static String label(RuntimeState st) {
