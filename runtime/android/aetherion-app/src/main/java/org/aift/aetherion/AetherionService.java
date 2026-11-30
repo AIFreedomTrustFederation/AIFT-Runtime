@@ -41,6 +41,8 @@ public final class AetherionService extends Service {
     static final String ACTION_SETUP = "org.aift.aetherion.SETUP";
     static final String ACTION_START = "org.aift.aetherion.START";
     static final String ACTION_TEST = "org.aift.aetherion.TEST";
+    static final String ACTION_CHAT = "org.aift.aetherion.CHAT";
+    static final String EXTRA_PROMPT = "local_prompt";
     static final String ACTION_STOP = "org.aift.aetherion.STOP";
     static final String ACTION_DELETE = "org.aift.aetherion.DELETE";
     static final int RUNTIME_PORT = 18080; // same reserved upstream port as the bootstrap engine
@@ -63,6 +65,9 @@ public final class AetherionService extends Service {
         volatile String admission = "";
         volatile String gateway = "off";
         volatile String pairingCode, pairingOrigin;
+        volatile String chatPrompt, chatReply, chatError;
+        volatile boolean chatBusy;
+        volatile int chatBudget;
         volatile long pairingExpires;
     }
 
@@ -91,6 +96,14 @@ public final class AetherionService extends Service {
         if (ACTION_SETUP.equals(action)) worker.execute(this::setup);
         else if (ACTION_START.equals(action)) worker.execute(this::startRuntime);
         else if (ACTION_TEST.equals(action)) worker.execute(this::test);
+        else if (ACTION_CHAT.equals(action) && !STATUS.chatBusy) {
+            String prompt = intent.getStringExtra(EXTRA_PROMPT);
+            STATUS.chatBusy = true;
+            STATUS.chatPrompt = prompt;
+            STATUS.chatReply = null;
+            STATUS.chatError = null;
+            worker.execute(() -> chat(prompt));
+        }
         else if (ACTION_STOP.equals(action)) worker.execute(() -> { unload("stopped by you"); stopSelf(); });
         else if (ACTION_DELETE.equals(action)) { cancelDownload = true; worker.execute(this::deleteAll); }
         return START_NOT_STICKY;
@@ -182,6 +195,7 @@ public final class AetherionService extends Service {
             new File(getFilesDir(), "logs/llama.log")));
         r = new SupervisedRuntime(sup, () -> readmit(m, model), m.edition, READY_TIMEOUT_MS);
         runtime = r;
+        STATUS.chatBudget = sup.promptBudget();
         return r;
     }
 
@@ -316,6 +330,45 @@ public final class AetherionService extends Service {
         sync();
     }
 
+    /** Native chat shares admission and in-flight accounting with browser inference. */
+    private void chat(String prompt) {
+        try {
+            Model m = installed();
+            if (m == null) {
+                STATUS.chatError = "Set up Aetherion first.";
+                return;
+            }
+            SupervisedRuntime r = runtimeFor(m);
+            // Refuse before loading if the message does not fit.
+            r.supervisor().validatePrompt(prompt);
+            ensureGateway(r);
+            String why = r.acquire();
+            if (why != null) {
+                STATUS.chatError = why;
+                set(RuntimeState.DEGRADED, why);
+                return;
+            }
+            try {
+                set(RuntimeState.GENERATING, "generating your message locally");
+                Supervisor.SelfTest result = r.supervisor().chat(prompt);
+                if (result.passed) {
+                    STATUS.chatReply = result.text;
+                    STATUS.tokensPerSecond = result.tokensPerSecond;
+                    STATUS.promptTokensPerSecond = result.promptTokensPerSecond;
+                } else {
+                    STATUS.chatError = result.error == null ? "Local generation failed." : result.error;
+                }
+            } finally {
+                r.release();
+                sync();
+            }
+        } catch (RuntimeException e) {
+            STATUS.chatError = e instanceof IllegalArgumentException ? e.getMessage() : "Local request failed.";
+        } finally {
+            STATUS.chatBusy = false;
+        }
+    }
+
     private void tick() {
         SupervisedRuntime r = runtime;
         if (r == null) return;
@@ -347,6 +400,10 @@ public final class AetherionService extends Service {
         prefs().edit().clear().apply();
         STATUS.modelId = null;
         STATUS.lastReply = null;
+        STATUS.chatPrompt = null;
+        STATUS.chatReply = null;
+        STATUS.chatError = null;
+        STATUS.chatBudget = 0;
         set(RuntimeState.UNINITIALIZED, "all Aetherion data on this device was deleted");
         stopSelf();
     }
