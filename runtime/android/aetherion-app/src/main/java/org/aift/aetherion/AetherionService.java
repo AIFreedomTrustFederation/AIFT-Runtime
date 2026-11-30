@@ -26,6 +26,7 @@ import org.aift.aetherion.core.Catalog;
 import org.aift.aetherion.core.Gateway;
 import org.aift.aetherion.core.Loopback;
 import org.aift.aetherion.core.Model;
+import org.aift.aetherion.core.NativeChat;
 import org.aift.aetherion.core.Provisioner;
 import org.aift.aetherion.core.Readiness;
 import org.aift.aetherion.core.RuntimeState;
@@ -66,12 +67,35 @@ public final class AetherionService extends Service {
         volatile String gateway = "off";
         volatile String pairingCode, pairingOrigin;
         volatile String chatPrompt, chatReply, chatError;
-        volatile boolean chatBusy;
-        volatile int chatBudget;
+        volatile boolean chatBusy, chatUseContext;
+        volatile int chatBudget, chatIncludedPairs;
         volatile long pairingExpires;
     }
 
     static final Status STATUS = new Status();
+    private static final NativeChat.Session CHAT_SESSION = new NativeChat.Session();
+
+    static void setChatContextEnabled(boolean enabled) {
+        synchronized (CHAT_SESSION) {
+            if (STATUS.chatBusy) return;
+            STATUS.chatUseContext = enabled;
+            if (!enabled) CHAT_SESSION.clear();
+        }
+    }
+
+    static void clearChatContext() {
+        synchronized (CHAT_SESSION) {
+            CHAT_SESSION.clear();
+            STATUS.chatIncludedPairs = 0;
+        }
+    }
+
+    private static void resetChatContext() {
+        synchronized (CHAT_SESSION) {
+            STATUS.chatUseContext = false;
+            clearChatContext();
+        }
+    }
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile SupervisedRuntime runtime;
     private volatile Gateway gateway;
@@ -102,7 +126,9 @@ public final class AetherionService extends Service {
             STATUS.chatPrompt = prompt;
             STATUS.chatReply = null;
             STATUS.chatError = null;
-            worker.execute(() -> chat(prompt));
+            STATUS.chatIncludedPairs = 0;
+            boolean include = STATUS.chatUseContext;
+            worker.execute(() -> chat(prompt, include));
         }
         else if (ACTION_STOP.equals(action)) worker.execute(() -> { unload("stopped by you"); stopSelf(); });
         else if (ACTION_DELETE.equals(action)) { cancelDownload = true; worker.execute(this::deleteAll); }
@@ -111,6 +137,7 @@ public final class AetherionService extends Service {
 
     @Override
     public void onDestroy() {
+        resetChatContext();
         worker.shutdownNow();
         Gateway g = gateway;
         if (g != null) g.stop();
@@ -126,6 +153,7 @@ public final class AetherionService extends Service {
 
     // --- first run --------------------------------------------------------------------------
     private void setup() {
+        resetChatContext();
         set(RuntimeState.DISCOVERING, "checking this device");
         Catalog catalog;
         try {
@@ -331,7 +359,7 @@ public final class AetherionService extends Service {
     }
 
     /** Native chat shares admission and in-flight accounting with browser inference. */
-    private void chat(String prompt) {
+    private void chat(String prompt, boolean includeHistory) {
         try {
             Model m = installed();
             if (m == null) {
@@ -340,7 +368,7 @@ public final class AetherionService extends Service {
             }
             SupervisedRuntime r = runtimeFor(m);
             // Refuse before loading if the message does not fit.
-            r.supervisor().validatePrompt(prompt);
+            NativeChat.Plan plan = r.supervisor().planChat(CHAT_SESSION, prompt, includeHistory && STATUS.chatUseContext);
             ensureGateway(r);
             String why = r.acquire();
             if (why != null) {
@@ -350,9 +378,13 @@ public final class AetherionService extends Service {
             }
             try {
                 set(RuntimeState.GENERATING, "generating your message locally");
-                Supervisor.SelfTest result = r.supervisor().chat(prompt);
+                STATUS.chatIncludedPairs = plan.includedPairs;
+                Supervisor.SelfTest result = r.supervisor().chat(plan);
                 if (result.passed) {
                     STATUS.chatReply = result.text;
+                    synchronized (CHAT_SESSION) {
+                        if (includeHistory && STATUS.chatUseContext) CHAT_SESSION.record(prompt, result.text);
+                    }
                     STATUS.tokensPerSecond = result.tokensPerSecond;
                     STATUS.promptTokensPerSecond = result.promptTokensPerSecond;
                 } else {
@@ -381,6 +413,7 @@ public final class AetherionService extends Service {
     }
 
     private void unload(String why) {
+        resetChatContext();
         cancelDeferred();
         SupervisedRuntime r = runtime;
         if (r != null) r.supervisor().unload(why);

@@ -38,6 +38,7 @@ public final class MainActivity extends Activity {
     private TextView state, detail, reply, phaseLabel;
     private SpectralTreeView tree;
     private EditText composer;
+    private Switch sessionContext;
     private Button sendChat, clearChat;
     private TextView chatStatus, chatExchange;
     private boolean calm;
@@ -109,7 +110,17 @@ public final class MainActivity extends Activity {
         runtime.addView(button("Stop / rest", SpectralPhase.REDSHIFT, v -> send(AetherionService.ACTION_STOP)));
 
         LinearLayout intelligence = panel(col, "INTELLIGENCE", SpectralPhase.BLUESHIFT);
-        intelligence.addView(text("Ask your local model. Each message is independent; no saved conversation or remote AI.", 14));
+        intelligence.addView(text("Ask your local model. Session context is optional and is never saved as conversation memory.", 14));
+        sessionContext = new Switch(this);
+        sessionContext.setText("Use previous messages in this session");
+        sessionContext.setTextColor(INK);
+        sessionContext.setMinHeight(dp(48));
+        sessionContext.setChecked(AetherionService.STATUS.chatUseContext);
+        sessionContext.setOnCheckedChangeListener((v, enabled) -> AetherionService.setChatContextEnabled(enabled));
+        intelligence.addView(sessionContext);
+        TextView contextNote = text("Off by default. Only complete exchanges that fit the local context are reused. Turning it off, stopping or clearing ends that context.", 13);
+        contextNote.setTextColor(MUTED);
+        intelligence.addView(contextNote);
         chatStatus = text("", 13);
         chatStatus.setTextColor(MUTED);
         chatStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -151,9 +162,10 @@ public final class MainActivity extends Activity {
             composer.setText("");
         });
         intelligence.addView(sendChat);
-        clearChat = button("Clear displayed exchange", SpectralPhase.INDIGO, v -> {
+        clearChat = button("Clear exchange and session context", SpectralPhase.INDIGO, v -> {
             AetherionService.Status s = AetherionService.STATUS;
             if (!s.chatBusy) {
+                AetherionService.clearChatContext();
                 s.chatPrompt = null;
                 s.chatReply = null;
                 s.chatError = null;
@@ -263,10 +275,13 @@ public final class MainActivity extends Activity {
         setIfChanged(reply, s.lastReply == null ? "No local test response yet." : "Last local test reply: " + s.lastReply);
         sendChat.setEnabled(!s.chatBusy);
         clearChat.setEnabled(!s.chatBusy);
+        sessionContext.setEnabled(!s.chatBusy);
+        if (sessionContext.isChecked() != s.chatUseContext) sessionContext.setChecked(s.chatUseContext);
         setIfChanged(chatStatus, s.chatBusy ? "Local request in progress. Stop is queued until it returns."
             : (s.chatBudget > 0 ? "Local prompt limit: " + s.chatBudget + " UTF-8 bytes." : "Set up a model first."));
         String exchange = s.chatPrompt == null ? "" : "You\n" + s.chatPrompt;
-        if (s.chatReply != null) exchange += "\n\nAetherion\n" + s.chatReply;
+        if (s.chatReply != null) exchange += "\n\nAetherion\n" + s.chatReply
+            + "\n\nPrevious complete exchanges included: " + s.chatIncludedPairs;
         if (s.chatError != null) exchange += "\n\nLocal request could not complete: " + s.chatError;
         setIfChanged(chatExchange, exchange);
         ui.postDelayed(this::refresh, 1000);
