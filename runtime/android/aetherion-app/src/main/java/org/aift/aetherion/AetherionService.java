@@ -162,8 +162,8 @@ public final class AetherionService extends Service {
 
     @Override
     public void onDestroy() {
-        NativeStream.Request r = activeChat;
-        if (r != null) r.cancel();
+        NativeStream.Request pending = activeChat;
+        if (pending != null) pending.cancel();
         resetChatContext();
         worker.shutdownNow();
         Gateway g = gateway;
