@@ -120,6 +120,23 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(layer.recall(None, "garden")["status"], "integrity_failed")
             self.assertEqual(layer.recall(None, "garden")["matches"], [])
 
+    def test_recall_survives_case_folding_that_moves_word_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            layer = identity.IdentityLayer(Path(directory), journal=True)
+            layer.append(None, "user", "Ziyaret İstanbul next spring.")
+            result = layer.recall(None, "i̇stanbul")  # scores via case folding, which splits "İ"
+            self.assertEqual(result["status"], "verified")
+            self.assertEqual(len(result["matches"]), 1)
+            self.assertIn("stanbul", result["matches"][0]["excerpt"])
+
+    def test_deeply_nested_tampered_line_is_an_integrity_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            layer = identity.IdentityLayer(Path(directory), journal=True)
+            layer.append(None, "user", "The garden is east.")
+            roots = Path(directory) / "memory/local-owner/roots.jsonl"
+            roots.write_text("[" * 200000 + "]" * 200000 + "\n")
+            self.assertEqual(layer.recall(None, "garden")["status"], "integrity_failed")
+
     def test_recall_limit_and_no_write(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

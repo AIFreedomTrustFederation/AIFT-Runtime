@@ -273,14 +273,19 @@ class IdentityLayer:
                     score = len(words & tokens)
                     if score:
                         # Select an excerpt near the first matching term.
-                        matches = [m for m in re.finditer(r"\w+", content)
-                                   if m.group().casefold() in words]
-                        start = max(0, matches[0].start() - 100)
+                        # Match on the case-folded text (the same text the score used), so
+                        # characters whose case folding changes word boundaries (e.g. "İ")
+                        # cannot leave a scored record without an excerpt position.
+                        folded = content.casefold()
+                        hit = next((m for m in re.finditer(r"\w+", folded) if m.group() in words), None)
+                        pos = hit.start() * len(content) // max(len(folded), 1) if hit else 0
+                        start = max(0, pos - 100)
                         best.append((score, n, {"seq": n, "at": rec["at"], "hash": rec["hash"],
                                                 "excerpt": content[start:start+320],
                                                 "truncated": start > 0 or start+320 < len(content)}))
                         best = sorted(best, key=lambda x: (x[0], x[1]), reverse=True)[:3]
-            except (ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+            except (ValueError, KeyError, TypeError, AttributeError, UnicodeError, RecursionError):
+                # RecursionError: a tampered line with deeply nested JSON is an integrity failure.
                 return {**result, "status": "integrity_failed", "matches": []}
             return {**result, "status": "verified", "head": prev, "matches": [x[2] for x in best]}
 
