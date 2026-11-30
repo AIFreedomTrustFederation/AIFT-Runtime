@@ -160,13 +160,32 @@ public final class Supervisor {
 
     /** One short real generation, like service.self_test. */
     public SelfTest selfTest(long timeoutMs) {
-        String key;
-        synchronized (this) {
-            if (!state.servesInference()) return new SelfTest(false, null, null, null, "runtime is " + state);
-            key = keyQuiet();
-        }
         String body = "{\"model\":\"aetherion\",\"messages\":[{\"role\":\"user\",\"content\":"
             + Loopback.quote("Count from 1 to 20, separated by spaces.") + "}],\"max_tokens\":48,\"temperature\":0,\"stream\":false}";
+        return complete(body, timeoutMs);
+    }
+
+    /** Real on-device, non-streaming single-turn request; caller must hold an acquired runtime. */
+    public SelfTest chat(String prompt) {
+        try {
+            return complete(NativeChat.request(prompt, cfg.ctx), 120_000);
+        } catch (IllegalArgumentException e) {
+            return new SelfTest(false, null, null, null, e.getMessage());
+        }
+    }
+
+    public int promptBudget() {
+        return NativeChat.promptBudget(cfg.ctx);
+    }
+
+    private SelfTest complete(String body, long timeoutMs) {
+        String key;
+        synchronized (this) {
+            if (!state.servesInference() || process == null || !process.isAlive())
+                return new SelfTest(false, null, null, null, "runtime is " + state);
+            key = keyQuiet();
+        }
+        if (key == null || key.isEmpty()) return new SelfTest(false, null, null, null, "local runtime key unavailable");
         try {
             Loopback.Reply r = Loopback.call(cfg.port, "POST", "/v1/chat/completions", key, body, (int) timeoutMs);
             if (r.status != 200) return new SelfTest(false, null, null, null, "HTTP " + r.status);
