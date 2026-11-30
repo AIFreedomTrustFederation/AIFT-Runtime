@@ -59,7 +59,7 @@ public final class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(16), dp(20), dp(16), dp(24));
         col.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{0xFF28213F, 0xFF100D26, 0xFF081827, 0xFF071D13, 0xFF221208, 0xFF18060B, 0xFF000000}));
+            new int[]{0xFF361437, 0xFF240D3C, 0xFF100D26, 0xFF081827, 0xFF071D13, 0xFF221208, 0xFF18060B, 0xFF000000}));
         TextView title = text("AETHERION", 28);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setLetterSpacing(.14f);
