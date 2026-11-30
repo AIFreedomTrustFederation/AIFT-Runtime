@@ -340,7 +340,7 @@ public final class AetherionService extends Service {
             }
             SupervisedRuntime r = runtimeFor(m);
             // Refuse before loading if the message does not fit.
-            org.aift.aetherion.core.NativeChat.request(prompt, r.supervisor().promptBudget() * 2);
+            r.supervisor().validatePrompt(prompt);
             ensureGateway(r);
             String why = r.acquire();
             if (why != null) {
