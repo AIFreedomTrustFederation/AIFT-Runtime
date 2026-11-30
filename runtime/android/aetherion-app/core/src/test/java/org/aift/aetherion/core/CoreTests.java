@@ -35,6 +35,7 @@ public final class CoreTests {
         run("runtime state transitions", CoreTests::states);
         run("spectral palette, lifecycle truth and readable ink", CoreTests::spectral);
         run("native chat request bounds and JSON fidelity", CoreTests::nativeChat);
+        run("opt-in session context, order, bounds and clearing", CoreTests::sessionContext);
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
         run("deferred startup schedule matches resources.readiness_delays", CoreTests::readiness);
@@ -94,6 +95,33 @@ public final class CoreTests {
         rejects(() -> NativeChat.request(" ", 512), "empty");
         rejects(() -> NativeChat.request("é".repeat(129), 512), "UTF-8 bound");
         rejects(() -> NativeChat.request("hello", 16), "context too small");
+    }
+
+    static void sessionContext() {
+        NativeChat.Session session = new NativeChat.Session();
+        session.record("first", "answer one");
+        session.record("second", "answer two");
+        NativeChat.Plan off = session.plan("now", 512, false);
+        eq(0, off.includedPairs, "no history without opt-in");
+        eq(1, Json.array(Json.object(Json.parse(off.body)).get("messages")).size(), "single user message");
+        NativeChat.Plan on = session.plan("now", 512, true);
+        eq(2, on.includedPairs, "complete pairs selected");
+        List<Object> msgs = Json.array(Json.object(Json.parse(on.body)).get("messages"));
+        eq(5, msgs.size(), "two exchanges plus current message");
+        eq("first", Json.object(msgs.get(0)).get("content"), "chronological first");
+        eq("assistant", Json.object(msgs.get(1)).get("role"), "assistant role");
+        eq("second", Json.object(msgs.get(2)).get("content"), "chronological second");
+        eq("now", Json.object(msgs.get(4)).get("content"), "current user preserved");
+        eq(0, session.plan("x".repeat(230), 512, true).includedPairs, "current prompt wins");
+        session.record("incomplete", null);
+        eq(2, session.size(), "failed result not saved");
+        for (int i = 0; i < 20; i++) session.record("question " + i, "answer");
+        eq(8, session.size(), "retention bound");
+        session.record("oversized", "x".repeat(3000));
+        eq(0, session.size(), "omit oversized pair without splicing old history");
+        session.record("private", "reply");
+        session.clear();
+        eq(0, session.plan("now", 512, true).includedPairs, "clear removes context");
     }
 
     static void spectral() {
