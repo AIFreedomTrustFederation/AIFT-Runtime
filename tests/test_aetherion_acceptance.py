@@ -178,6 +178,10 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
         self.assertTrue(self.existing.server_address, "the pre-existing service is still running")
         res = record["resources"]
         self.assertIsInstance(res["min_available_mib"], int)
+        self.assertEqual(record["calibration_sample"]["source"], "acceptance-non-physical")
+        self.assertEqual(record["admission"]["calibration_shadow"]["authoritative"], False)
+        state = install.read_state(install.Layout(self.home))
+        self.assertTrue(state["calibration"]["models"][state["current"]["model_sha256"]])
         self.assertIsInstance(res["peak_upstream_hwm_mib"], int)
 
     def device(self):
