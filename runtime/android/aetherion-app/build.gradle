@@ -1,0 +1,68 @@
+// Aetherion standalone Android app. No third-party libraries: the platform-independent core
+// (core/src/main/java) is shared with plain-JVM tests (run-core-tests.sh).
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+def appId = providers.gradleProperty('aetherion.applicationId').get()
+def generatedAssets = layout.buildDirectory.dir('generated/aetherion-assets').get().asFile
+def runtimeBinary = file('src/main/jniLibs/arm64-v8a/libllama_server.so')
+
+android {
+    namespace 'org.aift.aetherion'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId appId
+        minSdk 28          // the llama-server build targets android-28
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    buildTypes {
+        debug {
+            // Test-only builds never share an ID (or an upgrade path) with production installs.
+            applicationIdSuffix '.test'
+            versionNameSuffix '-test'
+        }
+        release {
+            minifyEnabled false
+            // No signingConfig: release is built UNSIGNED and signed offline by the owner
+            // (.github/workflows/aetherion-android-sign.yml, disabled by default).
+        }
+    }
+
+    // The runtime ships as lib*.so so Android extracts it, executable, into nativeLibraryDir
+    // (app data directories are not executable on Android 10+).
+    packaging { jniLibs { useLegacyPackaging true } }
+
+    sourceSets {
+        main {
+            java.srcDirs += 'core/src/main/java'
+            assets.srcDirs += generatedAssets
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}
+
+def copyCatalog = tasks.register('aetherionCatalog', Copy) {
+    from '../../bootstrap/manifests/aetherion-models.v1.json'
+    into generatedAssets
+}
+
+def checkRuntime = tasks.register('aetherionCheckRuntime') {
+    doLast {
+        if (!runtimeBinary.isFile()) {
+            throw new GradleException("Missing ${runtimeBinary}. Build it with runtime/bootstrap/build-llama-cpp.sh " +
+                "android-arm64 and copy bin/llama-server there (CI does this).")
+        }
+    }
+}
+
+tasks.named('preBuild') { dependsOn copyCatalog, checkRuntime }

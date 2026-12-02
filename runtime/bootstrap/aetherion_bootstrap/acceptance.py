@@ -48,7 +48,7 @@ REPO = "AIFreedomTrustFederation/AIFT-Runtime"
 EMULATOR_HARDWARE = {"goldfish", "ranchu", "vbox86", "cutf_cvm", "gce_x86"}
 EXIT = {"PASS": 0, "FAIL": 1, "BLOCKED": 3, "INCOMPLETE": 4, "PASS-NON-PHYSICAL": 10}
 # A physical PASS requires the full provenance chain, not just a working runtime.
-PROVENANCE_REQUIRED = ("model_sha256", "archive_sha256", "runtime_binary", "attestation")
+PROVENANCE_REQUIRED = ("source_clean", "model_sha256", "archive_sha256", "runtime_binary", "attestation")
 
 
 # --- device ---------------------------------------------------------------------------------------
@@ -352,7 +352,7 @@ class Gateway:
     def start(self, timeout: float) -> dict:
         pkg_root = str(Path(__file__).resolve().parent.parent)
         env = dict(os.environ, PYTHONPATH=pkg_root + os.pathsep + os.environ.get("PYTHONPATH", ""),
-                   PYTHONUNBUFFERED="1")
+                   PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
         cmd = [self.python, "-m", "aetherion_bootstrap", "--home", str(self.home), "serve",
                "--gateway-port", str(self.port), "--upstream-port", str(self.upstream_port),
                "--idle-unload-minutes", repr(self.idle_seconds / 60.0)]
@@ -495,9 +495,18 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
     started = datetime.now(timezone.utc)
     dev = device if device is not None else device_identity()
     run.add("device", "Device identity", "pass" if dev["physical"] else "skipped", dev["physical_reason"])
+    commit = _git_commit()
+    if commit is None:
+        run.add("source_clean", "Harness source is a clean, identified git checkout", "skipped",
+                "not run from a git checkout: the source revision cannot be proven")
+    elif commit.endswith("-dirty"):
+        run.add("source_clean", "Harness source is a clean, identified git checkout", "skipped",
+                f"tracked files differ from {commit[:12]}: this record cannot be a full PASS")
+    else:
+        run.add("source_clean", "Harness source is a clean, identified git checkout", "pass", commit)
 
     record = {"schema": SCHEMA, "started_at": started.isoformat(timespec="seconds"),
-              "harness": {"version": __version__, "source_commit": _git_commit(), "argv": sys.argv[1:]},
+              "harness": {"version": __version__, "source_commit": commit, "argv": sys.argv[1:]},
               "device": dev, "physical": dev["physical"], "checks": run.checks}
 
     def finish(gateway=None, sampler=None):
