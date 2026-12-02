@@ -33,6 +33,7 @@ public final class CoreTests {
         run("admission + choice parity with the Python engine", () -> parity(catalogJson, vectorsJson));
         run("application id rules", CoreTests::appId);
         run("runtime state transitions", CoreTests::states);
+        run("spectral palette, lifecycle truth and readable ink", CoreTests::spectral);
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
         run("deferred startup schedule matches resources.readiness_delays", CoreTests::readiness);
@@ -75,6 +76,44 @@ public final class CoreTests {
             return;
         }
         throw new AssertionError("expected rejection: " + what);
+    }
+
+    static void spectral() {
+        eq(9, SpectralPhase.values().length, "seven movements and two endpoints");
+        int[] colors = SpectralPhase.crownToRoot();
+        eq(0xFFFFFFFF, colors[0], "white crown");
+        eq(0xFF000000, colors[8], "black origin");
+        eq(0xFFB00020, colors[7], "deep red root");
+        eq(0xFF00852C, colors[4], "green heart");
+        eq(0xFF0047CC, colors[3], "blue expression");
+        colors[0] = 0;
+        eq(0xFFFFFFFF, SpectralPhase.crownToRoot()[0], "palette is not mutable global state");
+        for (RuntimeState state : RuntimeState.values()) {
+            SpectralPhase phase = SpectralPhase.forState(state);
+            check(phase != null, "complete mapping: " + state);
+            check(phase != SpectralPhase.WHITESHIFT && phase != SpectralPhase.INDIGO
+                && phase != SpectralPhase.VIOLET, "no invented completion, recall or integration: " + state);
+            eq(state == RuntimeState.ERROR || state == RuntimeState.DEGRADED
+                || state == RuntimeState.RECOVERING || state == RuntimeState.OFFLINE,
+                SpectralPhase.attention(state), "explicit attention: " + state);
+        }
+        eq(SpectralPhase.GREENSHIFT, SpectralPhase.forState(RuntimeState.READY), "ready");
+        eq(SpectralPhase.BLUESHIFT, SpectralPhase.forState(RuntimeState.GENERATING), "generating");
+        eq(SpectralPhase.BLACKSHIFT, SpectralPhase.forState(RuntimeState.IDLE), "resting");
+        for (SpectralPhase phase : SpectralPhase.values()) {
+            double ratio = (luminance(phase.ink) + .05) / (luminance(0xFF10131D) + .05);
+            check(ratio >= 4.5, "normal text contrast for " + phase + ": " + ratio);
+        }
+    }
+
+    static double luminance(int color) {
+        double sum = 0;
+        double[] weights = {.2126, .7152, .0722};
+        for (int i = 0; i < 3; i++) {
+            double v = ((color >> (16 - i * 8)) & 255) / 255.0;
+            sum += weights[i] * (v <= .04045 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4));
+        }
+        return sum;
     }
 
     static void json() {
