@@ -267,3 +267,24 @@ jobs:
           subject-path: |
             ${{ runner.temp }}/apk/aetherion-android-release-unsigned.apk
             ${{ runner.temp }}/apk/aetherion-android-test-signed.apk
+
+      - name: Verify generated attestation and official debug signature
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          apk="$RUNNER_TEMP/apk/aetherion-android-test-signed.apk"
+          "$bt/apksigner" verify --verbose --print-certs "$apk"
+          gh attestation verify "$apk" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/aetherion-android-app.yml" --source-digest "$GITHUB_SHA" --format json > "$RUNNER_TEMP/apk-attestation.json"
+          python3 - "$apk" "$RUNNER_TEMP/apk-attestation.json" <<'PY'
+          import hashlib, json, sys
+          digest = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()
+          results = json.load(open(sys.argv[2]))
+          if not any(s.get("digest", {}).get("sha256") == digest
+                     for r in results
+                     for s in r["verificationResult"]["statement"]["subject"]):
+              raise SystemExit("verified attestation subject mismatch")
+          print("Verified attestation subject:", digest)
+          PY
