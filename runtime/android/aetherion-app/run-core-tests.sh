@@ -16,3 +16,6 @@ java -cp "$out" org.aift.aetherion.core.CoreTests \
 
 # Signed update metadata and bounded APK verification (no network or Android SDK).
 java -cp "$out" org.aift.aetherion.core.UpdatePolicyTests
+
+# Atomic admission for active runtime work and installation preparation.
+java -cp "$out" org.aift.aetherion.core.MaintenanceGateTests

@@ -26,6 +26,7 @@ import org.aift.aetherion.core.Catalog;
 import org.aift.aetherion.core.Gateway;
 import org.aift.aetherion.core.Loopback;
 import org.aift.aetherion.core.Model;
+import org.aift.aetherion.core.MaintenanceGate;
 import org.aift.aetherion.core.Provisioner;
 import org.aift.aetherion.core.Readiness;
 import org.aift.aetherion.core.RuntimeState;
@@ -73,6 +74,7 @@ public final class AetherionService extends Service {
     private volatile Readiness waiting;
     private volatile java.util.concurrent.ScheduledFuture<?> retry;
     private volatile boolean cancelDownload;
+    private MaintenanceGate.Lease serviceWork;
 
     @Override
     public void onCreate() {
@@ -80,13 +82,21 @@ public final class AetherionService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Aetherion runtime", NotificationManager.IMPORTANCE_LOW));
         nm.createNotificationChannel(new NotificationChannel(PAIRING_CHANNEL, "Aetherion pairing codes", NotificationManager.IMPORTANCE_HIGH));
-        worker.scheduleWithFixedDelay(this::tick, 30, 30, TimeUnit.SECONDS);
-        if (installed() != null && STATUS.state == RuntimeState.UNINITIALIZED) set(RuntimeState.IDLE, "ready to start");
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         foreground();
+        if (serviceWork == null) {
+            serviceWork = UpdateApplication.MAINTENANCE.tryRuntime();
+            if (serviceWork == null) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            worker.scheduleWithFixedDelay(this::tick, 30, 30, TimeUnit.SECONDS);
+            if (installed() != null && STATUS.state == RuntimeState.UNINITIALIZED)
+                set(RuntimeState.IDLE, "ready to start");
+        }
         String action = intent == null ? null : intent.getAction();
         if (ACTION_SETUP.equals(action)) worker.execute(this::setup);
         else if (ACTION_START.equals(action)) worker.execute(this::startRuntime);
@@ -98,11 +108,32 @@ public final class AetherionService extends Service {
 
     @Override
     public void onDestroy() {
+        cancelDownload = true;
         worker.shutdownNow();
-        Gateway g = gateway;
-        if (g != null) g.stop();
-        SupervisedRuntime r = runtime;
-        if (r != null) r.supervisor().unload("service stopped");
+        MaintenanceGate.Lease lease = serviceWork;
+        if (lease != null) {
+            // Do not admit installation while a running worker is still unwinding or
+            // while it could still create a gateway or launch the native runtime.
+            new Thread(() -> {
+                try {
+                    while (!worker.awaitTermination(1, TimeUnit.MINUTES)) {
+                        // Keep the lease until real quiescence, not a guessed timeout.
+                    }
+                    Gateway g = gateway;
+                    if (g != null) g.stop();
+                    SupervisedRuntime r = runtime;
+                    if (r != null && !r.retire("service stopped")) {
+                        // A bounded stop was requested. Keep the interlock until the actual
+                        // child exits rather than looping kill attempts or guessing.
+                        r.supervisor().awaitOwnedExit();
+                    }
+                    STATUS.gateway = "off";
+                    lease.close();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "aetherion-runtime-teardown").start();
+        }
         super.onDestroy();
     }
 
@@ -153,7 +184,10 @@ public final class AetherionService extends Service {
             set(RuntimeState.DEGRADED, r.reason);
             return;
         }
-        prefs().edit().putString("installed_model", m.id).putString("installed_sha256", m.sha256).apply();
+        if (!prefs().edit().putString("installed_model", m.id).putString("installed_sha256", m.sha256).commit()) {
+            set(RuntimeState.ERROR, "verified model saved, but its selection could not be recorded");
+            return;
+        }
         set(RuntimeState.IDLE, (r.reused ? "model already present and verified" : "model downloaded and verified")
             + (ch.launchAdmissibleNow ? "" : "; not enough free memory to start it right now"));
     }
@@ -213,7 +247,7 @@ public final class AetherionService extends Service {
             return;
         }
         try {
-            Gateway g = new Gateway(GATEWAY_PORT, ORIGINS, ownerToken(), r, this::announcePairing, 1024);
+            Gateway g = new Gateway(GATEWAY_PORT, ORIGINS, ownerToken(), r, this::announcePairing, 1024, UpdateApplication.MAINTENANCE);
             g.start();
             gateway = g;
             STATUS.gateway = "on: http://127.0.0.1:" + GATEWAY_PORT + " (paired browsers only)";
@@ -327,24 +361,36 @@ public final class AetherionService extends Service {
         sync();
     }
 
-    private void unload(String why) {
+    private boolean unload(String why) {
         cancelDeferred();
-        SupervisedRuntime r = runtime;
-        if (r != null) r.supervisor().unload(why);
         Gateway g = gateway;
         gateway = null;
         if (g != null) g.stop();
         STATUS.gateway = "off";
+        SupervisedRuntime r = runtime;
+        if (r != null && !r.retire(why)) {
+            set(RuntimeState.CANCELLING, "waiting for the owned runtime process to stop");
+            return false;
+        }
+        runtime = null;
         set(installed() != null ? RuntimeState.IDLE : RuntimeState.UNINITIALIZED, why);
+        return true;
     }
 
     private void deleteAll() {
-        unload("deleting data");
+        if (!unload("deleting data")) {
+            stopSelf();
+            return;
+        }
         runtime = null;
         deleteTree(modelsDir());
         deleteTree(new File(getFilesDir(), "run"));
         deleteTree(new File(getFilesDir(), "logs"));
-        prefs().edit().clear().apply();
+        if (!prefs().edit().clear().commit()) {
+            set(RuntimeState.ERROR, "could not clear the saved model selection");
+            stopSelf();
+            return;
+        }
         STATUS.modelId = null;
         STATUS.lastReply = null;
         set(RuntimeState.UNINITIALIZED, "all Aetherion data on this device was deleted");

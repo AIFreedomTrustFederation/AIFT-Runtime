@@ -24,11 +24,12 @@ import java.security.MessageDigest;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import javax.net.ssl.HttpsURLConnection;
-import org.aift.aetherion.core.RuntimeState;
+import org.aift.aetherion.core.MaintenanceGate;
 import org.aift.aetherion.core.UpdatePolicy;
 
 /** Automatically checks on foreground entry, off the UI thread. Never launches inference. */
 public final class UpdateApplication extends Application implements Application.ActivityLifecycleCallbacks {
+    static final MaintenanceGate MAINTENANCE = new MaintenanceGate();
     private static final String ROOT = "https://aifreedomtrust.com/updates/aetherion/stable/";
     private static final long RESERVE = 768L * 1024 * 1024;
     private static final long DEADLINE_MS = 5 * 60 * 1000L;
@@ -213,24 +214,24 @@ public final class UpdateApplication extends Application implements Application.
         return p;
     }
 
-    private static boolean safeToInstall() {
-        RuntimeState state = AetherionService.STATUS.state;
-        return (state == RuntimeState.UNINITIALIZED || state == RuntimeState.OFFLINE)
-                && "off".equals(AetherionService.STATUS.gateway);
-    }
-    private void offer() {
+    void offer() {
         Activity a = foreground.get();
         UpdatePolicy p = staged;
         if (a == null || a.isFinishing() || a.isDestroyed() || prompted || checking || p == null
-                || p.expires <= System.currentTimeMillis() / 1000L || !safeToInstall()) return;
+                || p.expires <= System.currentTimeMillis() / 1000L || !MAINTENANCE.canPrepareInstall()) return;
         prompted = true;
         new AlertDialog.Builder(a).setTitle("Verified Aetherion update")
                 .setMessage("Version " + p.version + " is downloaded and verified. Android will confirm the in-place update; no model or data deletion is requested.")
                 .setNegativeButton("Later", null)
                 .setPositiveButton("Continue", (dialog, which) -> install(a, p)).show();
     }
+    private boolean validOffer(Activity a, UpdatePolicy p) {
+        return foreground.get() == a && !a.isFinishing() && !a.isDestroyed() && staged == p
+                && p.expires > System.currentTimeMillis() / 1000L;
+    }
+
     private void install(Activity a, UpdatePolicy p) {
-        if (!safeToInstall() || staged != p || p.expires <= System.currentTimeMillis() / 1000L) return;
+        if (!validOffer(a, p)) return;
         try {
             if (!getPackageManager().canRequestPackageInstalls()) {
                 a.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -238,29 +239,47 @@ public final class UpdateApplication extends Application implements Application.
                 prompted = false;
                 return;
             }
-            // Reverify on a worker immediately before granting the installer a read-only URI.
+        } catch (RuntimeException e) {
+            Toast.makeText(a, "Android installation permission unavailable.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        MaintenanceGate.Lease lease = MAINTENANCE.tryPrepareInstall();
+        if (lease == null) {
+            prompted = false;
+            Toast.makeText(a, "Stop the runtime before preparing the update.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
             worker.execute(() -> {
                 try {
                     verifyArchive(file(p), p);
                     a.runOnUiThread(() -> {
-                        if (foreground.get() != a || a.isFinishing() || a.isDestroyed()
-                                || !safeToInstall() || staged != p
-                                || p.expires <= System.currentTimeMillis() / 1000L) return;
-                        Uri uri = Uri.parse("content://" + getPackageName() + ".updates/" + p.sha256 + ".apk");
                         try {
+                            if (!validOffer(a, p) || !getPackageManager().canRequestPackageInstalls()) {
+                                prompted = false;
+                                return;
+                            }
+                            Uri uri = Uri.parse("content://" + getPackageName() + ".updates/" + p.sha256 + ".apk");
                             a.startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(uri,
                                     "application/vnd.android.package-archive")
                                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
                         } catch (RuntimeException e) {
+                            prompted = false;
                             Toast.makeText(a, "Android installer unavailable.", Toast.LENGTH_SHORT).show();
-                        }
+                        } finally { lease.close(); }
                     });
                 } catch (Exception e) {
-                    a.runOnUiThread(() -> Toast.makeText(a, "Update verification failed.", Toast.LENGTH_SHORT).show());
+                    lease.close();
+                    a.runOnUiThread(() -> {
+                        prompted = false;
+                        Toast.makeText(a, "Update verification failed.", Toast.LENGTH_SHORT).show();
+                    });
                 }
             });
         } catch (RuntimeException e) {
-            Toast.makeText(a, "Android installation permission unavailable.", Toast.LENGTH_SHORT).show();
+            lease.close();
+            prompted = false;
+            Toast.makeText(a, "Update preparation unavailable.", Toast.LENGTH_SHORT).show();
         }
     }
 }

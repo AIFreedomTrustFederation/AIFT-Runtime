@@ -88,3 +88,14 @@ The release owner must separately approve and provision a persistent APK signing
 `manifest.v1` contains exactly nine LF-terminated ASCII lines followed by a base64 SHA256withRSA signature over those nine lines, then a final LF. In order: `aift.android.update.v1`, `stable`, installed package ID, positive versionCode, APK size in bytes, APK SHA-256, APK certificate SHA-256, exact source commit SHA, Unix expiry (seconds, at most seven days in the future). Metadata signing and APK signing are separate trust responsibilities. The app verifies the installed and staged APK signer, package and version, and persists the highest observed version/digest. Publish only after the exact build attestation and release approval have been independently verified; the client does not independently verify GitHub attestation. Never place private keys in Git, logs or chat. No endpoint publication, key creation, signing activation or deployment is part of this source candidate.
 
 Run `bash run-core-tests.sh` for signed metadata and corrupt/oversize/downgrade/replay cases. Hosted Android compile, physical in-place upgrade, interrupted download, permission/installer handling and data preservation remain required acceptance gates.
+
+### Update preparation interlock
+
+The app can check and download updates while the runtime is in use. To
+continue to the Android installer, stop the runtime first. Preparation
+holds one exclusive in-process lease through final APK re-verification
+and handing the request to Android. Runtime service work, outstanding
+gateway requests, and model-licence writes cannot overlap that preparation.
+Canceling or failing preparation releases its lease. Dispatch is not
+installation success: this build does not yet recover a durable installer
+session or verify a completed in-place upgrade.
