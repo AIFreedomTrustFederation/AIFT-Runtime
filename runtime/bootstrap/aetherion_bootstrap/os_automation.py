@@ -9,11 +9,15 @@ import http.client
 import json
 import math
 import os
+import socket
 import stat
+import threading
+import time
 
 PROTOCOL = "aift-os-automation/1"
 STATES = {"observed", "not_configured", "invalid_configuration", "unavailable", "invalid_response"}
 JOB_STATES = {"queued", "retry", "running", "done", "dead"}
+REQUEST_TIMEOUT = 2
 MAX_BODY = 16384
 MAX_COUNT = 9007199254740991
 
@@ -82,8 +86,29 @@ def observe():
         token = _status_token(token_file)
     except (OSError, ValueError, AttributeError):
         return unavailable("invalid_configuration")
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=REQUEST_TIMEOUT)
+    timer = None
+    response = None
     try:
+        conn.connect()
+        sock = conn.sock
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or sock is None:
+            return unavailable("unavailable")
+
+        def interrupt():
+            # Capture this request's socket: HTTPConnection may detach it while
+            # reading a Connection: close response. Shutdown interrupts reads
+            # even when the response's buffered file still owns the descriptor.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(remaining, interrupt)
+        timer.daemon = True
+        timer.start()
         conn.request("GET", "/v1/automation/status", headers={
             "Authorization": "Bearer " + token, "Accept": "application/json",
         })
@@ -91,7 +116,9 @@ def observe():
         if response.status != 200:
             return unavailable("unavailable")
         body = response.read(MAX_BODY + 1)
-        if len(body) > MAX_BODY:
+        if time.monotonic() >= deadline:
+            return unavailable("unavailable")
+        if len(body) > MAX_BODY or response.length not in (None, 0):
             return unavailable("invalid_response")
         try:
             return normalize(json.loads(body))
@@ -100,4 +127,8 @@ def observe():
     except (OSError, http.client.HTTPException):
         return unavailable("unavailable")
     finally:
+        if timer is not None:
+            timer.cancel()
+        if response is not None:
+            response.close()
         conn.close()

@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,9 +25,20 @@ class Upstream(BaseHTTPRequestHandler):
         self.server.hits.append((self.path, self.headers.get("Authorization")))
         data = json.dumps(self.server.payload).encode()
         self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
+        mode = getattr(self.server, "response_mode", "normal")
+        self.send_header("Content-Length", str(len(data) + (5 if mode == "truncated" else 0)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            if mode == "slow":
+                for offset in range(0, len(data), 15):
+                    self.wfile.write(data[offset:offset + 15])
+                    self.wfile.flush()
+                    time.sleep(0.45)
+            else:
+                self.wfile.write(data)
+        except OSError:
+            # Expected when the gateway terminates this request at its deadline.
+            pass
 
     def log_message(self, *_args):
         pass
@@ -108,6 +120,20 @@ class DesktopStatusTests(unittest.TestCase):
             self.up.payload["automation"]["identity_verified"] = False
             self.up.payload["automation"]["jobs"] = {"queued": -1}
             self.assertEqual(self.req(token=self.token)[1]["automation"]["state"], "invalid_response")
+
+
+    def test_total_deadline_and_truncated_response_recovery(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.up.response_mode = "slow"
+            start = time.monotonic()
+            code, body = self.req(token=self.token)
+            self.assertEqual(code, 200)
+            self.assertEqual(body["automation"]["state"], "unavailable")
+            self.assertLess(time.monotonic() - start, 3)
+            self.up.response_mode = "truncated"
+            self.assertEqual(self.req(token=self.token)[1]["automation"]["state"], "invalid_response")
+            self.up.response_mode = "normal"
+            self.assertEqual(self.req(token=self.token)[1]["automation"]["state"], "observed")
 
 
 if __name__ == "__main__":
