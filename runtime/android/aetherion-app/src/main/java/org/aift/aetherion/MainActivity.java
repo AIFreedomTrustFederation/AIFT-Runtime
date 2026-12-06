@@ -109,6 +109,20 @@ public final class MainActivity extends Activity {
         runtime.addView(button("Start local intelligence", SpectralPhase.GREENSHIFT, v -> send(AetherionService.ACTION_START)));
         runtime.addView(button("Stop / rest", SpectralPhase.REDSHIFT, v -> send(AetherionService.ACTION_STOP)));
 
+        LinearLayout setup = panel(col, "FOUNDATION · SETUP", SpectralPhase.REDSHIFT);
+        setup.addView(text("First check this device. Review the selected model licence before downloading. If the selected model changes, review and accept its licence separately. Watch Local Runtime above for progress and recovery guidance.", 14));
+        license = new CheckBox(this);
+        license.setTextColor(INK);
+        license.setMinHeight(dp(48));
+        setup.addView(license);
+        setup.addView(button("Check device / set up model", SpectralPhase.SACRAL, v -> {
+            if (candidate != null && license.isChecked()) {
+                getSharedPreferences("aetherion", MODE_PRIVATE).edit()
+                    .putString("license_accepted:" + candidate.id, candidate.licenseId).apply();
+            }
+            send(AetherionService.ACTION_SETUP);
+        }));
+
         LinearLayout intelligence = panel(col, "INTELLIGENCE", SpectralPhase.BLUESHIFT);
         intelligence.addView(text("Ask your local model. Session context is optional and is never saved as conversation memory.", 14));
         sessionContext = new Switch(this);
@@ -186,20 +200,6 @@ public final class MainActivity extends Activity {
         reply.setTextIsSelectable(true);
         intelligence.addView(reply);
 
-        LinearLayout setup = panel(col, "FOUNDATION · SETUP", SpectralPhase.REDSHIFT);
-        setup.addView(text("Check device resources, review the model license, then download and verify the model.", 14));
-        license = new CheckBox(this);
-        license.setTextColor(INK);
-        license.setMinHeight(dp(48));
-        setup.addView(license);
-        setup.addView(button("Set up device and model", SpectralPhase.SACRAL, v -> {
-            if (candidate != null && license.isChecked()) {
-                getSharedPreferences("aetherion", MODE_PRIVATE).edit()
-                    .putString("license_accepted:" + candidate.id, candidate.licenseId).apply();
-            }
-            send(AetherionService.ACTION_SETUP);
-        }));
-
         LinearLayout ownership = panel(col, "SOVEREIGNTY · DEVICE CONTROL", SpectralPhase.SOLAR);
         ownership.addView(button("Export diagnostics", SpectralPhase.INDIGO, v -> {
             Intent share = new Intent(Intent.ACTION_SEND).setType("application/json")
@@ -253,10 +253,14 @@ public final class MainActivity extends Activity {
     private void refresh() {
         AetherionService.Status s = AetherionService.STATUS;
         if (s.modelId != null && (candidate == null || !candidate.id.equals(s.modelId))) {
+            // A checked box for one model must never carry consent to another model.
+            license.setChecked(false);
             candidate = defaultCandidate(); // setup chose a model for this device: show its licence
             if (candidate != null) {
                 license.setVisibility(View.VISIBLE);
                 license.setText("I accept the " + candidate.licenseId + " licence of " + candidate.name + " (" + candidate.licenseUrl + ")");
+            } else {
+                license.setVisibility(View.GONE);
             }
         }
         SpectralPhase phase = SpectralPhase.forState(s.state);
