@@ -54,7 +54,7 @@ def normalize(doc):
     }}
 
 
-def _owner_token(path):
+def _status_token(path):
     # Read only an owner-private regular file; no symlinks or FIFO/device reads.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -79,7 +79,7 @@ def observe():
         port = int(raw_port)
         if not 1 <= port <= 65535 or not token_file:
             raise ValueError("invalid configuration")
-        token = _owner_token(token_file)
+        token = _status_token(token_file)
     except (OSError, ValueError, AttributeError):
         return unavailable("invalid_configuration")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
