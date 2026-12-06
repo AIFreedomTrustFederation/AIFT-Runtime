@@ -78,6 +78,18 @@ public final class UpdatePolicy {
         return version > installed;
     }
 
+    /** Accept an exact suffix or a complete restart; never append an ambiguous response. */
+    public static long responseOffset(long requested, long total, int status,
+                                      String range, long length) throws IOException {
+        if (total <= 0 || total > MAX_APK || requested < 0 || requested >= total || length < -1)
+            throw new IOException("Invalid download bounds");
+        if (status == 200 && range == null && (length == -1 || length == total)) return 0;
+        if (status == 206 && requested > 0
+                && ("bytes " + requested + "-" + (total - 1) + "/" + total).equals(range)
+                && (length == -1 || length == total - requested)) return requested;
+        throw new IOException("Invalid APK range response");
+    }
+
     public void verify(InputStream in) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         byte[] buf = new byte[65536];

@@ -46,6 +46,20 @@ public final class UpdatePolicyTests {
         if (!valid.newer(1, 0, "") || valid.newer(2, 2, hash))
             throw new AssertionError("Wrong installed-version decision");
         valid.verify(new ByteArrayInputStream(APK));
+        if (UpdatePolicy.responseOffset(2, 4, 206, "bytes 2-3/4", 2) != 2
+                || UpdatePolicy.responseOffset(2, 4, 200, null, 4) != 0
+                || UpdatePolicy.responseOffset(0, 4, 200, null, -1) != 0
+                || UpdatePolicy.responseOffset(2, 4, 206, "bytes 2-3/4", -1) != 2)
+            throw new AssertionError("Wrong range or restart decision");
+        reject(() -> UpdatePolicy.responseOffset(2, 4, 206, "bytes 1-3/4", 3));
+        reject(() -> UpdatePolicy.responseOffset(2, 4, 206, "bytes 2-3/5", 2));
+        reject(() -> UpdatePolicy.responseOffset(2, 4, 206, "bytes 2-3/4", 3));
+        reject(() -> UpdatePolicy.responseOffset(2, 4, 206, null, 2));
+        reject(() -> UpdatePolicy.responseOffset(0, 4, 206, "bytes 0-3/4", 4));
+        reject(() -> UpdatePolicy.responseOffset(2, 4, 200, "bytes 2-3/4", 4));
+        reject(() -> UpdatePolicy.responseOffset(2, 4, 200, null, 2));
+        reject(() -> UpdatePolicy.responseOffset(2, 4, 302, null, 4));
+        reject(() -> UpdatePolicy.responseOffset(4, 4, 200, null, 4));
         reject(() -> valid.newer(1, 3, hash));
         reject(() -> valid.newer(1, 2, "0".repeat(64)));
         reject(() -> valid.verify(new ByteArrayInputStream(new byte[]{1,2,3})));

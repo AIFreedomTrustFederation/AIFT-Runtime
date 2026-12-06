@@ -82,7 +82,7 @@ public final class UpdateApplication extends Application implements Application.
     @Override public void onActivitySaveInstanceState(Activity a, Bundle b) { }
     @Override public void onActivityDestroyed(Activity a) { }
 
-    private static HttpsURLConnection open(String leaf) throws IOException {
+    private static HttpsURLConnection open(String leaf, long offset) throws IOException {
         HttpsURLConnection c = (HttpsURLConnection) new URL(ROOT + leaf).openConnection();
         c.setConnectTimeout(10000);
         c.setReadTimeout(10000);
@@ -90,7 +90,13 @@ public final class UpdateApplication extends Application implements Application.
         c.setUseCaches(false);
         c.setRequestProperty("Accept-Encoding", "identity");
         try {
-            if (c.getResponseCode() != 200) throw new IOException("Update endpoint unavailable");
+            if (offset > 0) c.setRequestProperty("Range", "bytes=" + offset + "-");
+            int status = c.getResponseCode();
+            if (status != 200 && !(offset > 0 && status == 206))
+                throw new IOException("Update endpoint unavailable");
+            String encoding = c.getContentEncoding();
+            if (encoding != null && !"identity".equalsIgnoreCase(encoding))
+                throw new IOException("Unexpected update content encoding");
             return c;
         } catch (IOException | RuntimeException e) {
             c.disconnect();
@@ -98,7 +104,7 @@ public final class UpdateApplication extends Application implements Application.
         }
     }
     private byte[] metadata() throws IOException {
-        HttpsURLConnection c = open("manifest.v1");
+        HttpsURLConnection c = open("manifest.v1", 0);
         long deadline = SystemClock.elapsedRealtime() + 30000;
         try (InputStream in = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[1024];
@@ -152,45 +158,61 @@ public final class UpdateApplication extends Application implements Application.
                 if (!dest.delete()) throw new IOException("Cannot discard invalid staged APK", corrupt);
             }
         }
-        // The updater owns only this cache directory. Remove stale partials, never model data.
-        File[] entries = directory().listFiles();
+        // Private content-addressed partials survive process death and are excluded from backup.
+        File partials = new File(getNoBackupFilesDir(), "update-partials");
+        if (!partials.isDirectory() && !partials.mkdirs())
+            throw new IOException("Cannot create persistent download staging");
+        File temp = new File(partials, p.sha256 + ".part.apk");
+        File[] entries = partials.listFiles();
         if (entries == null) throw new IOException("Cannot enumerate staging");
-        for (File f : entries) {
-            if (f.getName().matches("[0-9a-f]{64}\\.part\\.apk") && !f.delete())
-                throw new IOException("Cannot clear stale partial");
-        }
-        if (directory().getUsableSpace() < 2 * p.size + RESERVE)
+        for (File f : entries)
+            if (!f.equals(temp) && f.getName().matches("[0-9a-f]{64}\\.part\\.apk") && !f.delete())
+                throw new IOException("Cannot clear superseded partial");
+        if (temp.exists() && (!temp.isFile() || temp.length() > p.size) && !temp.delete())
+            throw new IOException("Cannot discard invalid partial");
+        long offset = temp.isFile() ? temp.length() : 0;
+        if (partials.getUsableSpace() < 2 * p.size + RESERVE - offset
+                || directory().getUsableSpace() < p.size + RESERVE)
             throw new IOException("Insufficient update storage");
-        File temp = new File(directory(), p.sha256 + ".part.apk");
-        HttpsURLConnection c = open(p.sha256 + ".apk");
-        long deadline = SystemClock.elapsedRealtime() + DEADLINE_MS;
-        try {
-            long advertised = c.getContentLengthLong();
-            if (advertised >= 0 && advertised != p.size) throw new IOException("Wrong APK length");
-            try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(temp)) {
-                byte[] buf = new byte[65536];
-                long size = 0;
-                for (int n; (n = in.read(buf)) != -1;) {
-                    size += n;
-                    if (size > p.size || SystemClock.elapsedRealtime() > deadline)
-                        throw new IOException("Update download bounds exceeded");
-                    out.write(buf, 0, n);
+        if (offset < p.size) {
+            HttpsURLConnection c = open(p.sha256 + ".apk", offset);
+            long deadline = SystemClock.elapsedRealtime() + DEADLINE_MS;
+            try {
+                long appendAt = UpdatePolicy.responseOffset(offset, p.size, c.getResponseCode(),
+                        c.getHeaderField("Content-Range"), c.getContentLengthLong());
+                try (InputStream in = c.getInputStream();
+                     FileOutputStream out = new FileOutputStream(temp, appendAt > 0)) {
+                    byte[] buf = new byte[65536];
+                    long size = appendAt;
+                    try {
+                        for (int n; (n = in.read(buf)) != -1;) {
+                            if (n > p.size - size) {
+                                out.getChannel().truncate(0);
+                                throw new IOException("APK exceeds signed size");
+                            }
+                            if (SystemClock.elapsedRealtime() > deadline)
+                                throw new IOException("Update download deadline exceeded");
+                            out.write(buf, 0, n);
+                            size += n;
+                        }
+                        if (size != p.size) throw new IOException("Incomplete APK; partial retained");
+                    } finally { out.getFD().sync(); }
                 }
-                if (size != p.size) throw new IOException("Incomplete APK");
-                out.getFD().sync();
-            }
-            verifyArchive(temp, p);
-            if (!temp.renameTo(dest)) throw new IOException("Cannot activate staged APK");
-            // Keep only the current verified APK in this updater-owned cache.
-            entries = directory().listFiles();
-            if (entries != null) for (File f : entries)
-                if (!f.equals(dest) && f.getName().matches("[0-9a-f]{64}\\.apk")) f.delete();
-            return p;
-        } finally {
-            c.disconnect();
-            if (temp.exists()) temp.delete();
+            } finally { c.disconnect(); }
         }
+        try {
+            verifyArchive(temp, p);
+        } catch (Exception corrupt) {
+            if (!temp.delete()) throw new IOException("Cannot discard corrupt completed APK", corrupt);
+            throw corrupt;
+        }
+        if (!temp.renameTo(dest)) throw new IOException("Cannot activate staged APK");
+        entries = directory().listFiles();
+        if (entries != null) for (File f : entries)
+            if (!f.equals(dest) && f.getName().matches("[0-9a-f]{64}\\.apk")) f.delete();
+        return p;
     }
+
     private static boolean safeToInstall() {
         RuntimeState state = AetherionService.STATUS.state;
         return (state == RuntimeState.UNINITIALIZED || state == RuntimeState.OFFLINE)
