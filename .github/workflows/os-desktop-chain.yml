@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: AIFreedomTrustFederation/www.aifreedomtrust.com
-          ref: 585a3b204a2c0dbf5e0adbd4504e8d9f56700078
+          ref: 2e4de873ca1c8e9d0b1e7e082fbc75e0601dda2a
           path: desktop-source
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
@@ -44,7 +44,7 @@ jobs:
         run: |
           test "$(git -C runtime-source rev-parse HEAD)" = "$RUNTIME_HEAD"
           test "$(git -C os-source rev-parse HEAD)" = 34b9831553079e2bb0e74ab73c7c64d4d0966160
-          test "$(git -C desktop-source rev-parse HEAD)" = 585a3b204a2c0dbf5e0adbd4504e8d9f56700078
+          test "$(git -C desktop-source rev-parse HEAD)" = 2e4de873ca1c8e9d0b1e7e082fbc75e0601dda2a
           (cd os-source && go build -o "$RUNNER_TEMP/aiftd" ./cmd/aiftd)
       - name: Exercise real local integration (fixture queue, not live App)
         run: python3 -B runtime-source/tests/desktop_automation_chain.py os-source desktop-source "$RUNNER_TEMP/aiftd"
