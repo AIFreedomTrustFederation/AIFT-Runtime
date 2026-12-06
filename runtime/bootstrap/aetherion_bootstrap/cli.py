@@ -225,11 +225,16 @@ def _start_upstream(args, layout, cur, port=None, pid_name="llama-server.pid"):
         threads = min(threads, cap) if threads else cap
     timeout = args.timeout or service.readiness_timeout(cur["model_size"], hw["memory"].get("total_mib"),
                                                         hw.get("cpu_count"))
-    return service.start(Path(cur["runtime_bin"]), Path(cur["model_path"]), port,
+    binary = Path(cur.get("runtime_bin") or "")
+    problem = _runtime_binary_problem(binary, cur.get("runtime_binary_sha256"))
+    if problem:
+        return {"ready": False, "reason": problem, "model_verified": True, "runtime_verified": False,
+                "launch_admission": admission, "estimate": est}
+    return service.start(binary, model_path, port,
                          layout.upstream_key, layout.logs / pid_name.replace(".pid", ".log"), layout.run / pid_name,
                          timeout, ctx_size=admission["context"], threads=threads,
                          extra=["--chat-template", cur["chat_template"]] if cur.get("chat_template") else None) | {
-                             "model_verified": True, "launch_admission": admission, "estimate": est}
+                             "model_verified": True, "runtime_verified": True, "launch_admission": admission, "estimate": est}
 
 
 def cmd_start(args) -> int:
@@ -266,6 +271,22 @@ def _record_tps(layout, test, slot=None, peak_rss=None, actual_context=None, ava
         install.write_state(layout, state)
 
 
+def _runtime_binary_problem(binary: Path, expected_digest: str | None) -> str | None:
+    """Check the executable against the digest recorded from the verified archive."""
+    if not expected_digest:
+        return "runtime binary digest not recorded; reinstall with verification"
+    try:
+        if not binary.is_file():
+            return f"runtime binary missing: {binary}"
+        if not os.access(binary, os.X_OK):
+            return f"runtime binary not executable: {binary}"
+        if download.sha256_file(binary) != expected_digest:
+            return "runtime binary bytes do not match the recorded SHA-256"
+    except OSError:
+        return "runtime binary could not be read for SHA-256 verification"
+    return None
+
+
 def slot_health(slot: dict | None) -> dict:
     """Integrity of one installed slot: model bytes (size + SHA-256), runtime binary, licence file."""
     if not slot:
@@ -279,14 +300,9 @@ def slot_health(slot: dict | None) -> dict:
     elif download.sha256_file(model) != slot.get("model_sha256"):
         problems.append("model bytes do not match the recorded SHA-256")
     binary = Path(slot.get("runtime_bin") or "")
-    if not binary.is_file():
-        problems.append(f"runtime binary missing: {binary}")
-    elif not os.access(binary, os.X_OK):
-        problems.append(f"runtime binary not executable: {binary}")
-    elif not slot.get("runtime_binary_sha256"):
-        problems.append("runtime binary digest not recorded; reinstall with verification")
-    elif download.sha256_file(binary) != slot["runtime_binary_sha256"]:
-        problems.append("runtime binary bytes do not match the recorded SHA-256")
+    problem = _runtime_binary_problem(binary, slot.get("runtime_binary_sha256"))
+    if problem:
+        problems.append(problem)
     lic = slot.get("license_file")
     if lic and not Path(lic).is_file():
         problems.append(f"licence file missing: {lic}")

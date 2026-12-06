@@ -46,7 +46,9 @@ fails. `doctor` re-hashes the current and previous slots' model bytes and checks
 binary and licence file; `doctor --repair` (or `serve --auto-recover` before starting) switches
 back to the previous slot when the current one is damaged and the previous one verifies. Neither
 command stops a running runtime (they refuse with exit 9), and nothing is ever deleted: damaged
-files are kept for inspection. `rollback` remains the manual one-step switch.
+files are kept for inspection. `rollback` remains the manual one-step switch. Normal startup and reload
+also check the executable digest before launch. Slots installed before executable digests were
+recorded require an explicit verified reinstall; the launcher neither backfills trust nor changes state.
 
 Device acceptance: see `runtime/android/acceptance/README.md`.
 
