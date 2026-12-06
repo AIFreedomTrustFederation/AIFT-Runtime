@@ -46,7 +46,16 @@ def main():
         q = Queue(str(db))
         assert q.enqueue("fixture-audit", "audit", {"repo": "AIFreedomTrustFederation/AIFT-OS"})
         assert q.status()["jobs"] == {"queued": 1}
-        worker = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(str(db), b"fixture-only-secret"))
+        malformed_health = threading.Event()
+
+        class WorkerHandler(make_handler(str(db), b"fixture-only-secret")):
+            def do_GET(self):
+                if self.path == "/healthz" and malformed_health.is_set():
+                    return self.reply(200, {"service": "aift-automation", "status": {
+                        "paused": False, "jobs": {"queued": None}}})
+                return super().do_GET()
+
+        worker = ThreadingHTTPServer(("127.0.0.1", 0), WorkerHandler)
         thread = threading.Thread(target=worker.serve_forever, daemon=True)
         thread.start()
         status_token, owner_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -114,6 +123,14 @@ console.log('Desktop observation:', snapshot.state);
                                env=dict(os.environ, TEST_ORIGIN=ORIGIN, TEST_PAIR_TOKEN=token,
                                         TEST_GATEWAY="http://127.0.0.1:" + str(state.port),
                                         EXPECTED=expected))
+            desktop("observed")
+            malformed_health.set()
+            code, body = get(os_port, "/v1/automation/status", status_token)
+            assert code == 200
+            invalid = json.loads(body)["automation"]
+            assert invalid["state"] == "invalid_response" and "jobs" not in invalid
+            desktop("invalid_response")
+            malformed_health.clear()
             desktop("observed")
             assert state.revoke_session(token, ORIGIN)
             desktop("not_paired")
