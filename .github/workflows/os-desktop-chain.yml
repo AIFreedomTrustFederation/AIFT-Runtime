@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: AIFreedomTrustFederation/AIFT-OS
-          ref: 46a37278ce97e8cb8be2bda4408da810fe9c87eb
+          ref: 34b9831553079e2bb0e74ab73c7c64d4d0966160
           path: os-source
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -43,7 +43,7 @@ jobs:
           RUNTIME_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git -C runtime-source rev-parse HEAD)" = "$RUNTIME_HEAD"
-          test "$(git -C os-source rev-parse HEAD)" = 46a37278ce97e8cb8be2bda4408da810fe9c87eb
+          test "$(git -C os-source rev-parse HEAD)" = 34b9831553079e2bb0e74ab73c7c64d4d0966160
           test "$(git -C desktop-source rev-parse HEAD)" = 585a3b204a2c0dbf5e0adbd4504e8d9f56700078
           (cd os-source && go build -o "$RUNNER_TEMP/aiftd" ./cmd/aiftd)
       - name: Exercise real local integration (fixture queue, not live App)
