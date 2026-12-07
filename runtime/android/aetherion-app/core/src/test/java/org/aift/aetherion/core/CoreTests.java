@@ -36,6 +36,7 @@ public final class CoreTests {
         run("spectral palette, lifecycle truth and readable ink", CoreTests::spectral);
         run("native chat request bounds and JSON fidelity", CoreTests::nativeChat);
         run("opt-in session context, order, bounds and clearing", CoreTests::sessionContext);
+        run("prompt limit is known from the installed model before the runtime exists", () -> configuredPromptBudget(catalogJson));
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
         run("deferred startup schedule matches resources.readiness_delays", CoreTests::readiness);
@@ -180,6 +181,17 @@ public final class CoreTests {
         rejects(() -> Json.parse("{} x"), "trailing data");
         rejects(() -> Json.parse("[01]"), "leading zero");
         rejects(() -> Json.parse("{\"a\":\"\u0001\"}"), "control char");
+    }
+
+    static void configuredPromptBudget(String text) {
+        Catalog c = Catalog.parse(text);
+        for (Model m : c.models) {
+            for (long available : new long[]{0, 1024, 2048, 8192, 65536}) {
+                Admission.Launch l = Admission.launch(m, new Admission.Device(true, "arm64", 8192, available, 20000));
+                eq(l.context, Admission.androidContext(m), m.id + " context does not depend on memory (" + available + ")");
+            }
+            check(NativeChat.promptBudget(Admission.androidContext(m)) > 0, m.id + " has a usable prompt limit");
+        }
     }
 
     static void catalog(String text) {
