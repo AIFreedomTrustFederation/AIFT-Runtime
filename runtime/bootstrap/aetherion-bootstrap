@@ -3,6 +3,7 @@
 import os
 import sys
 
+sys.dont_write_bytecode = True  # never leave __pycache__ in the source tree that acceptance hashes
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aetherion_bootstrap.cli import main  # noqa: E402
 

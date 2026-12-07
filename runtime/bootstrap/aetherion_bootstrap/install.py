@@ -12,6 +12,7 @@ import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -84,18 +85,34 @@ def write_secret(path: Path, value: str | None = None) -> str:
 def read_state(layout: Layout) -> dict:
     try:
         state = json.loads(layout.state_file.read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {"schema": SCHEMA_STATE, "current": None, "previous": None, "history": []}
-    if state.get("schema") != SCHEMA_STATE:
-        return {"schema": SCHEMA_STATE, "current": None, "previous": None, "history": []}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("installation state unreadable; preserve it for recovery") from exc
+    if not isinstance(state, dict) or state.get("schema") != SCHEMA_STATE:
+        raise RuntimeError("installation state schema invalid; preserve it for recovery")
     return state
 
 
 def write_state(layout: Layout, state: dict) -> None:
+    """Durable atomic replacement on POSIX; callers still need transaction locking."""
     layout.home.mkdir(parents=True, exist_ok=True)
-    tmp = layout.state_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    data = json.dumps(state, indent=2, sort_keys=True)
+    # Exclusive unique temporary file: concurrent writers cannot overwrite one another's staging.
+    # A failed write/replace leaves the staging evidence rather than deleting it automatically.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=layout.home,
+                                     prefix=".state-", suffix=".tmp", delete=False) as handle:
+        tmp = Path(handle.name)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, layout.state_file)
+    if os.name == "posix":
+        directory = os.open(layout.home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def activate(layout: Layout, slot: dict) -> dict:
