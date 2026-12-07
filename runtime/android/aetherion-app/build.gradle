@@ -5,6 +5,15 @@ plugins {
 }
 
 def appId = providers.gradleProperty('aetherion.applicationId').get()
+// Release owner supplies an independently approved public RSA update-metadata key (DER/SPKI, base64).
+// No key means no network update checks; CI debug builds never use the release channel.
+def updateKey = providers.gradleProperty('aetherion.updatePublicKey').orElse('').get()
+if (!(updateKey ==~ /[A-Za-z0-9+\/=]*/)) throw new GradleException('Invalid update public key encoding')
+def appVersionCode = providers.gradleProperty('aetherion.versionCode').orElse('1').get().toInteger()
+def appVersionName = providers.gradleProperty('aetherion.versionName').orElse('0.1.0').get()
+if (appVersionCode < 1 || appVersionCode > 2100000000 || !(appVersionName ==~ /[0-9A-Za-z.\-+]+/)) {
+    throw new GradleException('Invalid Android release version')
+}
 def generatedAssets = layout.buildDirectory.dir('generated/aetherion-assets').get().asFile
 def runtimeBinary = file('src/main/jniLibs/arm64-v8a/libllama_server.so')
 
@@ -12,12 +21,15 @@ android {
     namespace 'org.aift.aetherion'
     compileSdk 35
 
+    buildFeatures { buildConfig true }
+
     defaultConfig {
         applicationId appId
         minSdk 28          // the llama-server build targets android-28
         targetSdk 35
-        versionCode 1
-        versionName '0.1.0'
+        versionCode appVersionCode
+        versionName appVersionName
+        buildConfigField 'String', 'UPDATE_PUBLIC_KEY', '"' + updateKey + '"'
         ndk { abiFilters 'arm64-v8a' }
     }
 

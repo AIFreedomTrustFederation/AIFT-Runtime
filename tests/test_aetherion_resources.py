@@ -240,7 +240,8 @@ class CombinedLaunchGateTests(unittest.TestCase):
         model.write_bytes(b"GGUF" + b"\0" * 60)
         cur = {"model_path": str(model), "model_size": model.stat().st_size,
                "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(), "ctx_size": 4096,
-               "min_ram_mib": 1024, "resources": self.q05["resources"], "runtime_bin": "/bin/false"}
+               "min_ram_mib": 1024, "resources": self.q05["resources"], "runtime_bin": "/bin/false",
+               "runtime_binary_sha256": hashlib.sha256(Path("/bin/false").read_bytes()).hexdigest()}
         args = cli.build_parser().parse_args(["start"])
         orig_detect, orig_start = hardware.detect, cli.service.start
         started = []
@@ -256,6 +257,42 @@ class CombinedLaunchGateTests(unittest.TestCase):
         self.assertEqual(len(started), 1)
         self.assertEqual(started[0]["ctx_size"], 512)   # Android context cap for initial acceptance
         self.assertLessEqual(started[0]["threads"], 2)
+
+    def test_start_requires_recorded_runtime_digest_before_launch(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            layout = install.Layout(home)
+            layout.ensure()
+            model = home / "m.gguf"
+            model.write_bytes(b"GGUF" + b"\0" * 60)
+            binary = home / "runtime-test-data"
+            binary.write_bytes(b"not executable code; only a byte integrity fixture")
+            binary.chmod(0o700)
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            cur = {"model_path": str(model), "model_size": model.stat().st_size,
+                   "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+                   "ctx_size": 4096, "min_ram_mib": 1024, "resources": self.q05["resources"],
+                   "runtime_bin": str(binary)}
+            args = cli.build_parser().parse_args(["start"])
+            android = dict(hw(5628, 2048, "mobile"), os="android")
+
+            with patch.object(hardware, "detect", return_value=android), \
+                    patch.object(cli.service, "start", return_value={"ready": True}) as start:
+                for unverified, reason in ((cur, "digest not recorded"),
+                                           (dict(cur, runtime_binary_sha256="0" * 64), "do not match")):
+                    with self.subTest(reason=reason):
+                        result = cli._start_upstream(args, layout, unverified)
+                        self.assertFalse(result["ready"], result)
+                        self.assertFalse(result["runtime_verified"], result)
+                        self.assertIn(reason, result["reason"])
+                        start.assert_not_called()
+                result = cli._start_upstream(args, layout, dict(cur, runtime_binary_sha256=digest))
+                self.assertTrue(result["ready"], result)
+                self.assertTrue(result["runtime_verified"], result)
+                start.assert_called_once()
+                self.assertEqual(start.call_args.args[0], binary)
 
 
 class FakeRuntime:

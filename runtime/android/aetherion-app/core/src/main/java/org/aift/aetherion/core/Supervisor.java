@@ -216,10 +216,11 @@ public final class Supervisor {
     }
 
     /** Idle unload or user stop: ends only our own process. */
-    public synchronized void unload(String why) {
-        stopLocked();
-        state = RuntimeState.IDLE;
-        reason = why;
+    public synchronized boolean unload(String why) {
+        boolean stopped = stopLocked();
+        state = stopped ? RuntimeState.IDLE : RuntimeState.CANCELLING;
+        reason = stopped ? why : "waiting for the owned runtime process to stop";
+        return stopped;
     }
 
     /**
@@ -245,19 +246,34 @@ public final class Supervisor {
         return true;
     }
 
-    private void stopLocked() {
+    private boolean stopLocked() {
         Process p = process;
-        process = null;
-        if (p == null) return;
-        p.destroy();
-        try {
-            if (!p.waitFor(10, TimeUnit.SECONDS)) {
+        if (p == null) return true;
+        if (p.isAlive()) {
+            p.destroy();
+            try {
+                if (!p.waitFor(10, TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                    p.waitFor(5, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
                 p.destroyForcibly();
-                p.waitFor(5, TimeUnit.SECONDS);
+                Thread.currentThread().interrupt();
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            p.destroyForcibly();
+        }
+        if (p.isAlive()) return false;
+        process = null;
+        return true;
+    }
+
+    /** Called after admission is fenced. Wait for this process, never another port's owner. */
+    public void awaitOwnedExit() throws InterruptedException {
+        Process p;
+        synchronized (this) { p = process; }
+        if (p == null) return;
+        p.waitFor();
+        synchronized (this) {
+            if (process == p) process = null;
         }
     }
 
