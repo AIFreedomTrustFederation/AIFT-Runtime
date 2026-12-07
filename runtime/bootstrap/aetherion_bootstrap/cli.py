@@ -570,6 +570,12 @@ def cmd_memory(args) -> int:
         result = layer.recall(None, args.query)
         _print(result)
         return 0 if result["status"] in ("verified", "empty") else 8
+    if args.action == "forget":
+        if not args.query:
+            raise ValueError("memory forget requires a scope name from `memory stats`")
+        result = layer.forget_scope(args.query)
+        _print(result)
+        return 0 if result["status"] == "deleted" else 8
     scopes = layer.scopes()
     if args.action == "stats":
         _print({"identity": layer.identity["name"], "journal_scopes": {sc: len(layer.scope_records(sc)) for sc in scopes}})
@@ -664,8 +670,9 @@ def build_parser() -> argparse.ArgumentParser:
     ac.add_argument("--out", help="record directory (default: <home>/acceptance/<UTC timestamp>)")
     ac.set_defaults(func=lambda a: __import__("aetherion_bootstrap.acceptance", fromlist=["x"]).cmd_acceptance(a))
     mm = sub.add_parser("memory", help="model-agnostic identity and memory journal")
-    mm.add_argument("action", choices=["identity", "stats", "verify", "recall"])
-    mm.add_argument("query", nargs="?", help="explicit recall from local-owner journal only")
+    mm.add_argument("action", choices=["identity", "stats", "verify", "recall", "forget"])
+    mm.add_argument("query", nargs="?",
+                    help="recall: search text (local-owner journal only); forget: a scope name from `memory stats`")
     mm.set_defaults(func=cmd_memory)
     u = sub.add_parser("unit")
     u.add_argument("kind", choices=["systemd", "launchd", "windows"])

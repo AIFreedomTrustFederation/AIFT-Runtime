@@ -561,11 +561,21 @@ Implementation: `runtime/bootstrap/aetherion_bootstrap/identity.py` (PR #22), CL
   `branches.json` marks Fibonacci boundaries as `unsummarized`.
 * **Off by default.** Enabled only by `serve --memory-journal` or `gateway.json`
   `"memory_journal": true`. `memory verify` detects tampering (exit 8).
+* **Explicit recall.** `memory recall "<text>"` searches only the `local-owner` scope, only user
+  statements, after verifying the whole chain; at most 3 excerpts, a 4 MiB journal bound, and
+  `integrity_failed` (exit 8) instead of results when any record fails verification. Recalled
+  statements are historical, not verified facts, and nothing is written.
+* **Erase per scope.** `memory forget <scope>` (a name from `memory stats`) deletes that scope's
+  journal and checkpoints and nothing else. Turning the journal off stops new writes; it does
+  not delete what was kept. These are four separate capabilities: ephemeral session context
+  (native app, never saved), persistent journal (opt-in), verified recall (explicit) and
+  training (not implemented).
 
 ### 15.3 Not done
 
-Summaries for trunk/branches/leaves, retrieval and injection of memory into prompts, a consent UI
-in the desktop, export/erase per scope, and training (fruits).
+Summaries for trunk/branches/leaves, automatic injection of recalled memory into prompts, a
+consent UI in the desktop, per-scope export, recall across paired-browser scopes, and training
+(fruits).
 
 ### 15.4 Genesis
 

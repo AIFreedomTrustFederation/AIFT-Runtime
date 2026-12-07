@@ -294,6 +294,37 @@ class IdentityLayer:
             return []
         return sorted(p.name for p in self.memory_dir.iterdir() if (p / "roots.jsonl").exists())
 
+    def forget_scope(self, scope: str) -> dict:
+        """Delete one trust domain's journal and checkpoints at the owner's explicit request.
+
+        Only an existing scope name (as listed by ``scopes()``) is accepted, so a caller cannot
+        reach outside ``memory/``. Other scopes, the identity and consent settings are untouched;
+        turning the journal off is a separate choice and does not delete anything by itself.
+        """
+        if not isinstance(scope, str) or scope in ("", ".", "..") or "/" in scope or "\\" in scope:
+            raise ValueError("forget requires a scope name listed by `memory stats`")
+        with self._lock:
+            if self.memory_dir.is_symlink():
+                raise ValueError("memory directory is a symbolic link; refusing to delete through it")
+            d = self.memory_dir / scope
+            if d.is_symlink() or not d.is_dir():
+                return {"scope": scope, "status": "absent", "deleted_records": 0}
+            roots = d / "roots.jsonl"
+            try:
+                count = sum(1 for line in roots.read_bytes().splitlines() if line.strip())
+            except FileNotFoundError:
+                count = 0
+            for name in ("roots.jsonl", "branches.json", "branches.tmp"):
+                try:
+                    (d / name).unlink()
+                except FileNotFoundError:
+                    pass
+            try:
+                d.rmdir()  # only if nothing else was placed there
+            except OSError:
+                pass
+            return {"scope": scope, "status": "deleted", "deleted_records": count}
+
 
 def extract_reply(payload: bytes, stream: bool) -> str:
     """Assistant text from an OpenAI-style response (JSON) or SSE stream, best effort."""

@@ -159,6 +159,61 @@ class MemoryTests(unittest.TestCase):
         roots.write_text(roots.read_text().replace('"x"', '"y"'))
         self.assertEqual(cli.main(["--home", str(home), "memory", "verify"]), 8)
 
+    def test_journal_continues_verified_across_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            first = identity.IdentityLayer(home, journal=True)
+            first.append_turn(None, "My dog is called Orion.", "Noted.")
+            head = first.verify(None)["head"]
+            again = identity.IdentityLayer(home, journal=True)  # a new process after restart
+            self.assertEqual(again.verify(None), {"ok": True, "records": 2, "head": head})
+            again.append(None, "user", "Orion likes the river.")
+            self.assertEqual(again.verify(None)["records"], 3)
+            self.assertEqual(again.records(None)[2]["prev"], head)
+            self.assertEqual(len(again.recall(None, "orion")["matches"]), 2)
+
+    def test_withdrawn_consent_writes_nothing_and_keeps_existing_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            identity.IdentityLayer(home, journal=True).append(None, "user", "Keep this.")
+            withdrawn = identity.IdentityLayer(home, journal=False)
+            self.assertIsNone(withdrawn.append(None, "user", "Do not keep this."))
+            withdrawn.append_turn("https://aifreedomtrust.com", "nor this", "nor this reply")
+            self.assertEqual(withdrawn.scopes(), ["local-owner"])
+            self.assertEqual([r["content"] for r in withdrawn.records(None)], ["Keep this."])
+
+    def test_forget_deletes_only_the_named_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append_turn(None, "local fact", "ok")
+            site = "https://aifreedomtrust.com"
+            layer.append(site, "user", "site fact")
+            site_scope = identity.scope_for(site)
+            self.assertEqual(layer.forget_scope("local-owner"), {"scope": "local-owner", "status": "deleted", "deleted_records": 2})
+            self.assertFalse((home / "memory" / "local-owner").exists())
+            self.assertEqual(layer.recall(None, "fact")["status"], "empty")
+            self.assertEqual(layer.scopes(), [site_scope])
+            self.assertTrue(layer.verify_scope(site_scope)["ok"])
+            self.assertEqual(layer.forget_scope("local-owner")["status"], "absent")
+            for bad in ("", "..", "../identity", "a/b", "a\\b"):
+                with self.assertRaises(ValueError):
+                    layer.forget_scope(bad)
+            self.assertTrue((home / "identity" / "identity.json").exists())
+            # A new journal after deletion starts a fresh, valid chain.
+            layer.append(None, "user", "new start")
+            self.assertEqual(layer.verify(None), {"ok": True, "records": 1, "head": layer.records(None)[0]["hash"]})
+
+    def test_cli_memory_forget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            identity.IdentityLayer(home, journal=True).append(None, "user", "x")
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget", "local-owner"]), 0)
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget", "local-owner"]), 8)
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget"]), 2)
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget", "../identity"]), 2)
+            self.assertTrue((home / "identity" / "identity.json").exists())
+
 
 class GatewayIntegrationTests(unittest.TestCase):
     """Real gateway + fake loopback upstream: identity injection and consent-gated journaling."""
