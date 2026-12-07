@@ -74,7 +74,7 @@ class VerdictTests(unittest.TestCase):
 
     def test_physical_pass_requires_full_provenance(self):
         r = acceptance.Run()
-        for cid in ("model_sha256", "archive_sha256", "runtime_binary"):
+        for cid in ("source_clean", "model_sha256", "archive_sha256", "runtime_binary"):
             r.add(cid, cid, "pass")
         r.add("attestation", "attestation", "skipped")
         self.assertEqual(r.verdict(True), "INCOMPLETE")
@@ -142,7 +142,8 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
         install.write_secret(layout.gateway_token)
         slot = {"edition": "community", "license_id": "Apache-2.0", "license_file": str(lic), "notice_file": None,
                 "manifest_version": "test", "runtime_target": "linux-x64", "runtime_sha256": "0" * 64,
-                "runtime_bin": str(self.binary), "model_id": "fixture-0", "model_sha256": service_sha(model),
+                "runtime_bin": str(self.binary), "runtime_binary_sha256": service_sha(self.binary),
+                "model_id": "fixture-0", "model_sha256": service_sha(model),
                 "model_size": model.stat().st_size, "model_path": str(model), "ctx_size": 512, "resources": {},
                 "min_ram_mib": 0, "chat_template": None}
         install.activate(layout, slot)
@@ -178,6 +179,10 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
         self.assertTrue(self.existing.server_address, "the pre-existing service is still running")
         res = record["resources"]
         self.assertIsInstance(res["min_available_mib"], int)
+        self.assertEqual(record["calibration_sample"]["source"], "acceptance-non-physical")
+        self.assertEqual(record["admission"]["calibration_shadow"]["authoritative"], False)
+        state = install.read_state(install.Layout(self.home))
+        self.assertTrue(state["calibration"]["models"][state["current"]["model_sha256"]])
         self.assertIsInstance(res["peak_upstream_hwm_mib"], int)
 
     def device(self):
@@ -296,6 +301,26 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
                                                  existing_ports={})
         self.assertEqual((record["verdict"], code), ("FAIL", 1))
         self.assertNotIn("startup", {c["id"] for c in record["checks"]})
+
+
+class SourceTreeTests(unittest.TestCase):
+    def test_dirty_source_is_never_a_full_pass(self):
+        r = acceptance.Run()
+        r.add("source_clean", "src", "skipped", "tracked files differ")
+        for cid in acceptance.PROVENANCE_REQUIRED[1:]:
+            r.add(cid, cid, "pass")
+        self.assertEqual(r.verdict(True), "INCOMPLETE")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_running_the_launcher_leaves_no_bytecode_in_the_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            copy = Path(d) / "rt"
+            shutil.copytree(ROOT / "runtime" / "bootstrap", copy, ignore=shutil.ignore_patterns("__pycache__"))
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")}
+            res = subprocess.run([sys.executable, str(copy / "aetherion-bootstrap"), "--home", str(Path(d) / "h"), "detect"],
+                                 capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(list(copy.rglob("__pycache__")) + list(copy.rglob("*.pyc")), [])
 
 
 class OwnershipHelperTests(unittest.TestCase):

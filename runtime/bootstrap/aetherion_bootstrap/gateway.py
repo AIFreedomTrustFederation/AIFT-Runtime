@@ -29,6 +29,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
 from .service import LOOPBACK, generation_timeouts
+from .federation_evidence import PublicEvidence
+from . import os_automation
 
 MAX_BODY = 1024 * 1024
 PAIR_CODE_TTL = 120
@@ -107,6 +109,7 @@ class GatewayState:
         # is unloaded after ``idle_unload_seconds`` without requests and reloaded (SHA re-verified,
         # admission re-checked, self-test re-run) on the next authorized model request.
         self.identity = identity
+        self.public_evidence = PublicEvidence()
         self.runtime = runtime
         self.idle_unload_seconds = idle_unload_seconds
         self.inflight = 0
@@ -324,6 +327,17 @@ def make_handler(state: GatewayState):
             ok, origin = self._gate()
             if not ok:
                 return
+            if self.path == "/aetherion/v1/os/automation":
+                # Separate opt-in: existing inference consent is not consent to disclose OS state.
+                if not os_automation.enabled_origin():
+                    return self._send(404, {"error": "OS status disabled", "code": "not_found"}, origin)
+                if origin != os_automation.enabled_origin():
+                    return self._send(403, {"error": "OS status origin not allowed", "code": "origin_not_allowed"}, origin)
+                token = self._token()
+                if (not token or hmac.compare_digest(_h(token), state.owner_hash)
+                        or not state.authorized(token, origin)):
+                    return self._send(401, {"error": "paired browser required", "code": "unauthorized"}, origin)
+                return self._send(200, os_automation.observe(), origin)
             if self.path == "/aetherion/v1/status":
                 state.detect_crash()
                 live = self._upstream_ready()
@@ -340,6 +354,10 @@ def make_handler(state: GatewayState):
                                         "accepted": accepted, "edition": acc.get("edition"),
                                         "authorized": state.authorized(self._token(), origin),
                                         "pairing": "code-confirmation", "recovered_crashes": state.crashes}, origin)
+            if self.path == "/aetherion/v1/federation/status":
+                if not state.authorized(self._token(), origin):
+                    return self._send(401, {"error": "unauthorized", "code": "unauthorized"}, origin)
+                return self._send(200, state.public_evidence.report(), origin)
             return self._authed_proxy("GET", origin)
 
         def do_POST(self):

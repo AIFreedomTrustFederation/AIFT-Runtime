@@ -1,0 +1,50 @@
+name: OS desktop integration chain
+on:
+  pull_request:
+    paths:
+      - 'runtime/bootstrap/aetherion_bootstrap/gateway.py'
+      - 'runtime/bootstrap/aetherion_bootstrap/os_automation.py'
+      - 'tests/desktop_automation_chain.py'
+      - '.github/workflows/os-desktop-chain.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: runtime-source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AIFreedomTrustFederation/AIFT-OS
+          ref: 7dfe51c0004e759221c54383df79606a77220ecd
+          path: os-source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AIFreedomTrustFederation/www.aifreedomtrust.com
+          ref: 2e4de873ca1c8e9d0b1e7e082fbc75e0601dda2a
+          path: desktop-source
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: os-source/go.mod
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify exact revisions and compile real OS daemon
+        env:
+          RUNTIME_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git -C runtime-source rev-parse HEAD)" = "$RUNTIME_HEAD"
+          test "$(git -C os-source rev-parse HEAD)" = 7dfe51c0004e759221c54383df79606a77220ecd
+          test "$(git -C desktop-source rev-parse HEAD)" = 2e4de873ca1c8e9d0b1e7e082fbc75e0601dda2a
+          (cd os-source && go build -o "$RUNNER_TEMP/aiftd" ./cmd/aiftd)
+      - name: Exercise real local integration (fixture queue, not live App)
+        run: python3 -B runtime-source/tests/desktop_automation_chain.py os-source desktop-source "$RUNNER_TEMP/aiftd"

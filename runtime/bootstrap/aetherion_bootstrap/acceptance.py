@@ -48,7 +48,7 @@ REPO = "AIFreedomTrustFederation/AIFT-Runtime"
 EMULATOR_HARDWARE = {"goldfish", "ranchu", "vbox86", "cutf_cvm", "gce_x86"}
 EXIT = {"PASS": 0, "FAIL": 1, "BLOCKED": 3, "INCOMPLETE": 4, "PASS-NON-PHYSICAL": 10}
 # A physical PASS requires the full provenance chain, not just a working runtime.
-PROVENANCE_REQUIRED = ("model_sha256", "archive_sha256", "runtime_binary", "attestation")
+PROVENANCE_REQUIRED = ("source_clean", "model_sha256", "archive_sha256", "runtime_binary", "attestation")
 
 
 # --- device ---------------------------------------------------------------------------------------
@@ -352,7 +352,7 @@ class Gateway:
     def start(self, timeout: float) -> dict:
         pkg_root = str(Path(__file__).resolve().parent.parent)
         env = dict(os.environ, PYTHONPATH=pkg_root + os.pathsep + os.environ.get("PYTHONPATH", ""),
-                   PYTHONUNBUFFERED="1")
+                   PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
         cmd = [self.python, "-m", "aetherion_bootstrap", "--home", str(self.home), "serve",
                "--gateway-port", str(self.port), "--upstream-port", str(self.upstream_port),
                "--idle-unload-minutes", repr(self.idle_seconds / 60.0)]
@@ -495,9 +495,18 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
     started = datetime.now(timezone.utc)
     dev = device if device is not None else device_identity()
     run.add("device", "Device identity", "pass" if dev["physical"] else "skipped", dev["physical_reason"])
+    commit = _git_commit()
+    if commit is None:
+        run.add("source_clean", "Harness source is a clean, identified git checkout", "skipped",
+                "not run from a git checkout: the source revision cannot be proven")
+    elif commit.endswith("-dirty"):
+        run.add("source_clean", "Harness source is a clean, identified git checkout", "skipped",
+                f"tracked files differ from {commit[:12]}: this record cannot be a full PASS")
+    else:
+        run.add("source_clean", "Harness source is a clean, identified git checkout", "pass", commit)
 
     record = {"schema": SCHEMA, "started_at": started.isoformat(timespec="seconds"),
-              "harness": {"version": __version__, "source_commit": _git_commit(), "argv": sys.argv[1:]},
+              "harness": {"version": __version__, "source_commit": commit, "argv": sys.argv[1:]},
               "device": dev, "physical": dev["physical"], "checks": run.checks}
 
     def finish(gateway=None, sampler=None):
@@ -505,6 +514,7 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
             gateway.stop()
         if sampler is not None:
             record["resources"] = sampler.finish()
+            _calibration_sample(layout, record)
         record["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         record["verdict"] = run.verdict(dev["physical"])
         record["manual_pending"] = [c["id"] for c in run.checks if c["status"] == "manual"]
@@ -594,6 +604,8 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
     record["admission"] = {"launch_admission": admission, "resource_estimate": est, "memory": hw.get("memory"),
                            "waited": {"minutes_allowed": wait_min, "seconds": att.get("waited_seconds", 0),
                                       "checks": waits}}
+    from . import calibration
+    record["admission"]["calibration_shadow"] = calibration.shadow_decision(cur, hw, state)
     if not ok:
         why = reason
         run.add("admission", "Resource admission (Android floor 2048 MiB available)", "blocked",
@@ -771,6 +783,24 @@ def _lifecycle(args, run, record, layout, cur, hw, admission, gw, pid_file, exis
     run.add("desktop", "Universal Desktop on this device reaches the gateway", "manual",
             "operator step: start `serve`, open https://aifreedomtrust.com/os/ in this device's browser, allow "
             "loopback, pair with the code shown in the terminal, send one message, then Disconnect & revoke")
+
+
+def _calibration_sample(layout, record) -> None:
+    """Store this run's measured runtime peak as a controlled calibration sample (shadow mode only)."""
+    from . import calibration
+    peak = (record.get("resources") or {}).get("peak_upstream_hwm_mib")
+    slot = record.get("slot") or {}
+    adm = (record.get("admission") or {}).get("launch_admission") or {}
+    by_id = {c["id"]: c["status"] for c in record["checks"]}
+    if type(peak) is not int or by_id.get("inference") != "pass":
+        return  # only a run that really generated counts as a measurement
+    state = install.read_state(layout)
+    sample = calibration.record(state, model_sha256=slot.get("model_sha256"), ctx=adm.get("context"), peak_hwm_mib=peak,
+                                available_before_mib=adm.get("available_mib"),
+                                source="acceptance-physical" if record.get("physical") else "acceptance-non-physical")
+    if sample:
+        install.write_state(layout, state)
+        record["calibration_sample"] = sample
 
 
 # --- record output ------------------------------------------------------------------------------

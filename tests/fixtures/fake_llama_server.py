@@ -60,7 +60,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(404, {"error": {"code": 404, "message": "not found"}})
         last = str((body.get("messages") or [{}])[-1].get("content", ""))
         n = int(body.get("max_tokens") or 16)
-        words = [f" {i}" for i in range(1, n + 1)] if last.startswith("Count") else \
+        slow = last.startswith("Count") or "long" in last.lower()  # long replies stream slowly (Stop tests)
+        words = [f" {i}" for i in range(1, n + 1)] if slow else \
             [w for w in " Fake reply from the test fixture .".split(" ") if w][:max(1, n)]
         timings = {"prompt_n": len(last.split()) + 8, "prompt_per_second": 120.0,
                    "predicted_n": len(words), "predicted_per_second": 25.0}
@@ -76,7 +77,7 @@ class H(BaseHTTPRequestHandler):
                 chunk = {"choices": [{"delta": {"content": w + " "}}]}
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
-                time.sleep(0.05 if last.startswith("Count") else 0.01)
+                time.sleep(0.05 if slow else 0.01)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
