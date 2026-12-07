@@ -16,6 +16,7 @@ public final class SupervisedRuntime implements Gateway.Runtime {
     private final String edition;
     private final long readyTimeoutMs;
     private int inflight;
+    private boolean retiring;
     private long served;
     private long lastActivity = System.currentTimeMillis();
     private volatile boolean accepted;
@@ -33,8 +34,14 @@ public final class SupervisedRuntime implements Gateway.Runtime {
     }
 
     @Override
-    public void detectCrash() {
-        sup.checkCrash(readyTimeoutMs);
+    public synchronized void detectCrash() {
+        if (!retiring) sup.checkCrash(readyTimeoutMs);
+    }
+
+    /** Fence all subsequent gateway admission before trying to stop the owned child. */
+    public synchronized boolean retire(String why) {
+        retiring = true;
+        return sup.unload(why);
     }
 
     @Override
@@ -44,6 +51,7 @@ public final class SupervisedRuntime implements Gateway.Runtime {
 
     /** Load (if needed) and verify; also used by the app's own screen. */
     public synchronized String ensureLoaded() {
+        if (retiring) return "runtime is stopping";
         if (sup.state().servesInference() && sup.healthyNow()) return null;
         String why = admit == null ? null : admit.check();
         if (why != null) return why;
@@ -91,8 +99,7 @@ public final class SupervisedRuntime implements Gateway.Runtime {
     /** Unload after {@code idleMs} without requests; never while a request is in flight. */
     public synchronized boolean maybeUnload(long idleMs, long now) {
         if (inflight > 0 || sup.state() != RuntimeState.READY || now - lastActivity < idleMs) return false;
-        sup.unload("unloaded after " + idleMs / 60000 + " idle minutes; the next request reloads it");
-        return true;
+        return sup.unload("unloaded after " + idleMs / 60000 + " idle minutes; the next request reloads it");
     }
 
     public synchronized int inflight() {

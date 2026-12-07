@@ -142,7 +142,8 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
         install.write_secret(layout.gateway_token)
         slot = {"edition": "community", "license_id": "Apache-2.0", "license_file": str(lic), "notice_file": None,
                 "manifest_version": "test", "runtime_target": "linux-x64", "runtime_sha256": "0" * 64,
-                "runtime_bin": str(self.binary), "model_id": "fixture-0", "model_sha256": service_sha(model),
+                "runtime_bin": str(self.binary), "runtime_binary_sha256": service_sha(self.binary),
+                "model_id": "fixture-0", "model_sha256": service_sha(model),
                 "model_size": model.stat().st_size, "model_path": str(model), "ctx_size": 512, "resources": {},
                 "min_ram_mib": 0, "chat_template": None}
         install.activate(layout, slot)
@@ -178,6 +179,10 @@ class EndToEndNonPhysicalTests(unittest.TestCase):
         self.assertTrue(self.existing.server_address, "the pre-existing service is still running")
         res = record["resources"]
         self.assertIsInstance(res["min_available_mib"], int)
+        self.assertEqual(record["calibration_sample"]["source"], "acceptance-non-physical")
+        self.assertEqual(record["admission"]["calibration_shadow"]["authoritative"], False)
+        state = install.read_state(install.Layout(self.home))
+        self.assertTrue(state["calibration"]["models"][state["current"]["model_sha256"]])
         self.assertIsInstance(res["peak_upstream_hwm_mib"], int)
 
     def device(self):

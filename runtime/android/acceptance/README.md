@@ -57,6 +57,15 @@ Exit codes: `0` physical PASS · `4` INCOMPLETE (physical and working, but `--ar
 | Resources | Minimum MemAvailable, peak runtime RSS / high-water, thermal zones and battery (`termux-battery-status` when installed) sampled throughout. |
 | Universal Desktop | **Manual**: open `https://aifreedomtrust.com/os/` in the device browser, allow loopback, pair, send one message, disconnect & revoke. |
 
+## Calibration evidence
+
+Every record includes `admission.calibration_shadow`: the production decision (2048 MiB floor),
+what an experimental calibrated requirement would decide, and whether the evidence is sufficient.
+A run that really generated also stores its measured runtime peak as a calibration sample
+(`acceptance-physical` on a phone, `acceptance-non-physical` elsewhere). Several physical runs on
+different days are the evidence a future, separately approved floor change would need; the
+harness never changes admission itself.
+
 ## Waiting for memory instead of failing
 
 On a busy phone, `--wait-for-resources MINUTES` (harness, `install-and-accept.sh` and `serve`)

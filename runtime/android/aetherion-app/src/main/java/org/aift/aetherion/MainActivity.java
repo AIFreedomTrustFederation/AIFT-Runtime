@@ -24,10 +24,12 @@ import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import org.aift.aetherion.core.Catalog;
 import org.aift.aetherion.core.Model;
+import org.aift.aetherion.core.MaintenanceGate;
 import org.aift.aetherion.core.RuntimeState;
 import org.aift.aetherion.core.SpectralPhase;
 
@@ -155,11 +157,18 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (AetherionService.STATUS.chatBusy) return;
-            sendChat.setEnabled(false);
-            Intent request = new Intent(this, AetherionService.class).setAction(AetherionService.ACTION_CHAT)
-                .putExtra(AetherionService.EXTRA_PROMPT, prompt);
-            startForegroundService(request);
-            composer.setText("");
+            MaintenanceGate.Lease lease = UpdateApplication.MAINTENANCE.tryWork();
+            if (lease == null) {
+                updatePreparing();
+                return;
+            }
+            try {
+                Intent request = new Intent(this, AetherionService.class).setAction(AetherionService.ACTION_CHAT)
+                    .putExtra(AetherionService.EXTRA_PROMPT, prompt);
+                startForegroundService(request);
+                sendChat.setEnabled(false);
+                composer.setText("");
+            } finally { lease.close(); }
         });
         intelligence.addView(sendChat);
         clearChat = button("Clear exchange and session context", SpectralPhase.INDIGO, v -> {
@@ -182,15 +191,24 @@ public final class MainActivity extends Activity {
         LinearLayout setup = panel(col, "FOUNDATION · SETUP", SpectralPhase.REDSHIFT);
         setup.addView(text("Check device resources, review the model license, then download and verify the model.", 14));
         license = new CheckBox(this);
-        license.setTextColor(INK);
+license.setTextColor(INK);
         license.setMinHeight(dp(48));
         setup.addView(license);
         setup.addView(button("Set up device and model", SpectralPhase.SACRAL, v -> {
-            if (candidate != null && license.isChecked()) {
-                getSharedPreferences("aetherion", MODE_PRIVATE).edit()
-                    .putString("license_accepted:" + candidate.id, candidate.licenseId).apply();
+            MaintenanceGate.Lease lease = UpdateApplication.MAINTENANCE.tryWork();
+            if (lease == null) {
+                updatePreparing();
+                return;
             }
-            send(AetherionService.ACTION_SETUP);
+            try {
+                if (candidate != null && license.isChecked() &&
+                    !getSharedPreferences("aetherion", MODE_PRIVATE).edit()
+                    .putString("license_accepted:" + candidate.id, candidate.licenseId).commit()) {
+                    Toast.makeText(this, "Could not save model licence choice.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                send(AetherionService.ACTION_SETUP);
+            } finally { lease.close(); }
         }));
 
         LinearLayout ownership = panel(col, "SOVEREIGNTY · DEVICE CONTROL", SpectralPhase.SOLAR);
@@ -244,6 +262,7 @@ public final class MainActivity extends Activity {
     }
 
     private void refresh() {
+        ((UpdateApplication) getApplication()).offer();
         AetherionService.Status s = AetherionService.STATUS;
         if (s.modelId != null && (candidate == null || !candidate.id.equals(s.modelId))) {
             candidate = defaultCandidate(); // setup chose a model for this device: show its licence
@@ -318,9 +337,20 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updatePreparing() {
+        Toast.makeText(this, "Aetherion is preparing an update. Try again shortly.", Toast.LENGTH_SHORT).show();
+    }
+
     private void send(String action) {
-        Intent i = new Intent(this, AetherionService.class).setAction(action);
-        startForegroundService(i);
+        MaintenanceGate.Lease lease = UpdateApplication.MAINTENANCE.tryWork();
+        if (lease == null) {
+            updatePreparing();
+            return;
+        }
+        try {
+            Intent i = new Intent(this, AetherionService.class).setAction(action);
+            startForegroundService(i);
+        } finally { lease.close(); }
     }
 
     private TextView text(String s, int sp) {

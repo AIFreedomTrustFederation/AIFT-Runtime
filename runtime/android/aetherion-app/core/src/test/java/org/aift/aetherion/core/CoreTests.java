@@ -504,6 +504,11 @@ public final class CoreTests {
             rep = r.req("POST", "/v1/chat/completions", null, r.owner, chat);
             check(rep.startsWith("HTTP/1.1 200"), "serving after crash recovery");
             check(r.req("GET", "/v1/models", "https://aifreedomtrust.com", null, null).startsWith("HTTP/1.1 401"), "browser without token: 401");
+            check(r.rt.retire("service stopped"), "retirement confirms the child stopped");
+            check(Loopback.portFree(r.sup.port()), "retirement released the owned runtime's port");
+            eq("runtime is stopping", r.rt.acquire(), "late gateway request cannot restart a retired runtime");
+            r.rt.detectCrash();
+            check(Loopback.portFree(r.sup.port()), "retired runtime is not restarted by health checks");
         }
     }
 
