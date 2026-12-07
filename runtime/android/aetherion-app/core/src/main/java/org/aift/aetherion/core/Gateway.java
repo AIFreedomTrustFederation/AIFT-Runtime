@@ -90,6 +90,7 @@ public final class Gateway {
     private final Runtime rt;
     private final Announcer announcer;
     private final int maxTokensCap;
+    private final MaintenanceGate maintenance;
     private final SecureRandom random = new SecureRandom();
     private final Map<String, Object[]> sessions = new HashMap<>(); // sha256(token) -> {origin, expiresMs}
     private final Map<String, Object[]> pending = new HashMap<>(); // pairingId -> {code, origin, expiresMs, attempts}
@@ -99,6 +100,12 @@ public final class Gateway {
     private Thread acceptor;
 
     public Gateway(int port, List<String> allowedOrigins, String ownerToken, Runtime rt, Announcer announcer, int maxTokensCap) {
+        this(port, allowedOrigins, ownerToken, rt, announcer, maxTokensCap, null);
+    }
+
+    public Gateway(int port, List<String> allowedOrigins, String ownerToken, Runtime rt, Announcer announcer,
+                   int maxTokensCap, MaintenanceGate maintenance) {
+        this.maintenance = maintenance;
         for (String o : allowedOrigins) {
             String c = Origins.parse(o);
             allowed.put(c, c);
@@ -253,6 +260,11 @@ public final class Gateway {
 
         @Override
         public void run() {
+            MaintenanceGate.Lease lease = maintenance == null ? null : maintenance.tryWork();
+            if (maintenance != null && lease == null) {
+                reject();
+                return;
+            }
             try {
                 s.setSoTimeout(30_000);
                 out = s.getOutputStream();
@@ -261,6 +273,7 @@ public final class Gateway {
                 // client went away
             } finally {
                 reject();
+                if (lease != null) lease.close();
             }
         }
 

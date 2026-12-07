@@ -77,3 +77,25 @@ The ID is set in one place (`gradle.properties` → `aetherion.applicationId`). 
 **Owner decision before the first production-signed build:** keep `org.aift.aetherion` (optionally
 acquire `aift.org`), or switch to an ID under a Federation-controlled domain such as
 `com.aifreedomtrust.aetherion`.
+
+
+## Automatic application updates (source candidate; release activation pending)
+
+The Android Application registers foreground lifecycle callbacks and checks the stable update channel on cold launch and foreground entry, coalescing rapid resumes. The installed app remains usable when the network, signature, storage or package checks fail. The updater stages only an authenticated newer APK in its own private cache, reuses a fully verified staged APK, and never downloads a model or stops another service. It offers Android installation confirmation only while the native runtime is uninitialized/offline and its gateway is off. No silent installation. Interrupted partial downloads restart; byte-range resume and persistent progress UI remain follow-ups. Test/debug builds do not contact the stable channel.
+
+The release owner must separately approve and provision a persistent APK signing identity, metadata signing key and canonical HTTPS publication path. Set Gradle properties `aetherion.versionCode` (strictly increasing), `aetherion.versionName` and `aetherion.updatePublicKey` (base64 DER/SPKI RSA public key, >=2048 bits). Without the public key, the updater performs no network activity. The canonical endpoint is proposed as `https://aifreedomtrust.com/updates/aetherion/stable/` and must be approved and published before activation. The immutable APK filename is its lower-case SHA-256 plus `.apk`. No redirects or arbitrary URLs are accepted.
+
+`manifest.v1` contains exactly nine LF-terminated ASCII lines followed by a base64 SHA256withRSA signature over those nine lines, then a final LF. In order: `aift.android.update.v1`, `stable`, installed package ID, positive versionCode, APK size in bytes, APK SHA-256, APK certificate SHA-256, exact source commit SHA, Unix expiry (seconds, at most seven days in the future). Metadata signing and APK signing are separate trust responsibilities. The app verifies the installed and staged APK signer, package and version, and persists the highest observed version/digest. Publish only after the exact build attestation and release approval have been independently verified; the client does not independently verify GitHub attestation. Never place private keys in Git, logs or chat. No endpoint publication, key creation, signing activation or deployment is part of this source candidate.
+
+Run `bash run-core-tests.sh` for signed metadata and corrupt/oversize/downgrade/replay cases. Hosted Android compile, physical in-place upgrade, interrupted download, permission/installer handling and data preservation remain required acceptance gates.
+
+### Update preparation interlock
+
+The app can check and download updates while the runtime is in use. To
+continue to the Android installer, stop the runtime first. Preparation
+holds one exclusive in-process lease through final APK re-verification
+and handing the request to Android. Runtime service work, outstanding
+gateway requests, and model-licence writes cannot overlap that preparation.
+Canceling or failing preparation releases its lease. Dispatch is not
+installation success: this build does not yet recover a durable installer
+session or verify a completed in-place upgrade.
