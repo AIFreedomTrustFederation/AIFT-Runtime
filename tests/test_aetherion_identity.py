@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -203,6 +206,115 @@ class MemoryTests(unittest.TestCase):
             # A new journal after deletion starts a fresh, valid chain.
             layer.append(None, "user", "new start")
             self.assertEqual(layer.verify(None), {"ok": True, "records": 1, "head": layer.records(None)[0]["hash"]})
+
+    def test_forget_refuses_symlinks_and_special_files_without_reading_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "x")
+            roots = home / "memory" / "local-owner" / "roots.jsonl"
+            secret = home / "outside.txt"
+            secret.write_text("not memory\n" * 3)
+            roots.unlink()
+            roots.symlink_to(secret)
+            with self.assertRaises(ValueError):
+                layer.forget_scope("local-owner")
+            self.assertTrue(roots.is_symlink() and secret.read_text() == "not memory\n" * 3)
+            roots.unlink()
+            os.mkfifo(roots)  # would block a plain read() forever
+            with self.assertRaises(ValueError):
+                layer.forget_scope("local-owner")
+            roots.unlink()
+            other = home / "elsewhere"
+            other.mkdir()
+            (other / "roots.jsonl").write_text("{}\n")
+            linked = home / "memory" / "linked-scope"
+            linked.symlink_to(other, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                layer.forget_scope("linked-scope")
+            self.assertTrue((other / "roots.jsonl").exists())
+            for bad in (".locks", ".hidden", "a\x00b"):
+                with self.assertRaises(ValueError):
+                    layer.forget_scope(bad)
+
+    def test_forget_oversized_journal_deletes_without_counting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "x")
+            roots = home / "memory" / "local-owner" / "roots.jsonl"
+            with roots.open("ab") as fh:
+                fh.write(b"y\n" * (identity.MAX_JOURNAL_BYTES // 2 + 1))
+            self.assertEqual(layer.forget_scope("local-owner"),
+                             {"scope": "local-owner", "status": "deleted", "deleted_records": None})
+            self.assertFalse(roots.exists())
+
+    def test_forget_waits_for_another_instance_holding_the_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            writer = identity.IdentityLayer(home, journal=True)
+            eraser = identity.IdentityLayer(home, journal=True)  # separate lock objects, like the CLI
+            writer.append(None, "user", "first")
+            held, done, result = threading.Event(), threading.Event(), {}
+
+            def hold_and_write():
+                with writer._scope_lock("local-owner"):
+                    held.set()
+                    time.sleep(0.4)
+                    writer._append_locked(None, "user", "written while erase waits", None)
+
+            def erase():
+                held.wait(5)
+                result["r"] = eraser.forget_scope("local-owner")
+                done.set()
+
+            threads = [threading.Thread(target=hold_and_write), threading.Thread(target=erase)]
+            for t in threads:
+                t.start()
+            self.assertFalse(done.wait(0.2), "erase must wait for the in-flight write")
+            for t in threads:
+                t.join(10)
+            self.assertEqual(result["r"]["deleted_records"], 2, "the waited-for record is erased too")
+            self.assertEqual(writer.scopes(), [])
+
+    def test_forget_and_append_across_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            identity.IdentityLayer(home, journal=True).append(None, "user", "before")
+            ready = home / "ready"
+            code = (
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from aetherion_bootstrap import identity\n"
+                "home = Path(sys.argv[2])\n"
+                "layer = identity.IdentityLayer(home, journal=True)\n"
+                "with layer._scope_lock('local-owner'):\n"
+                "    (home / 'ready').write_text('1')\n"
+                "    time.sleep(0.5)\n"
+                "    layer._append_locked(None, 'user', 'other process', None)\n"
+                "for i in range(150):\n"
+                "    layer.append_turn(None, 'q%d' % i, 'a%d' % i)\n"
+            )
+            proc = subprocess.Popen([sys.executable, "-I", "-c", code, str(ROOT / "runtime" / "bootstrap"), str(home)],
+                                    stderr=subprocess.PIPE)
+            deadline = time.time() + 10
+            while not ready.exists() and time.time() < deadline:
+                time.sleep(0.01)
+            eraser = identity.IdentityLayer(home, journal=False)
+            first = eraser.forget_scope("local-owner")
+            self.assertEqual(first["deleted_records"], 2, "waited for the other process's record")
+            for _ in range(20):
+                eraser.forget_scope("local-owner")
+                time.sleep(0.005)
+            _, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err.decode())
+            result = eraser.verify(None)
+            self.assertTrue(result["ok"], result)
+            records = eraser.records(None)
+            # Whatever survived is a complete, gap-free chain of whole question/answer turns.
+            self.assertEqual([r["seq"] for r in records], list(range(1, len(records) + 1)))
+            self.assertEqual([r["role"] for r in records], ["user", "assistant"] * (len(records) // 2))
 
     def test_cli_memory_forget(self):
         with tempfile.TemporaryDirectory() as directory:

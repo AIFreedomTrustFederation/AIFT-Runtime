@@ -33,14 +33,24 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+try:  # POSIX
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 SCHEMA_IDENTITY = "aift.aetherion.identity.v1"
 SCHEMA_ROOT = "aift.memory.fibonacci.v1#root"
 GENESIS_HASH = "0" * 64
 BUDGET_WEIGHTS = {"recent": 34, "retrieved": 21, "summaries": 13, "output": 21, "system": 8}
+MAX_JOURNAL_BYTES = 4 * 1024 * 1024  # recall and erase never read more than this
+LOCKS_DIR = ".locks"  # never a scope name: scope_for() output cannot start with "."
 
 DEFAULT_CHARTER = (
     "You are Aetherion, the local, sovereign assistant of the AI Freedom Trust Federation, running on "
@@ -160,35 +170,76 @@ class IdentityLayer:
         rec = json.loads(last)
         return rec["seq"], rec["hash"]
 
-    def append_turn(self, origin: str | None, user: str | None, reply: str | None) -> None:
-        """Append a user turn and its reply adjacently, even with concurrent requests."""
+    @contextmanager
+    def _scope_lock(self, scope: str):
+        """Exclusive lock on one scope, shared by every process using this home.
+
+        Append, checkpoint, verified read and erase of a scope all hold it, so a CLI ``memory
+        forget`` cannot interleave with a running gateway's journal write. The lock file lives in
+        ``memory/.locks/``, which erase never removes, so a waiter never holds a deleted inode.
+        """
         with self._lock:
+            locks = self.memory_dir / LOCKS_DIR
+            locks.mkdir(parents=True, exist_ok=True)
+            if self.memory_dir.is_symlink() or locks.is_symlink():
+                raise OSError("memory lock directory is a symbolic link")
+            fd = os.open(locks / f"{scope}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                else:
+                    while True:
+                        try:
+                            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                            break
+                        except OSError:
+                            continue  # LK_LOCK gives up after ~10 s; keep waiting
+                try:
+                    yield
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    else:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            finally:
+                os.close(fd)
+
+    def append_turn(self, origin: str | None, user: str | None, reply: str | None) -> None:
+        """Append a user turn and its reply adjacently, even with concurrent requests or processes."""
+        if not self.journal_enabled or not (user or reply):
+            return
+        with self._scope_lock(scope_for(origin)):
             if user:
-                self.append(origin, "user", user)
+                self._append_locked(origin, "user", user, None)
             if reply:
-                self.append(origin, "assistant", reply)
+                self._append_locked(origin, "assistant", reply, None)
 
     def append(self, origin: str | None, role: str, content: str, session: str | None = None) -> dict | None:
         if not self.journal_enabled:
             return None
-        with self._lock:
-            d = self._scope_dir(origin)
-            roots = d / "roots.jsonl"
-            seq, prev = self._tail(roots)
-            info = self.model_info() or {}
-            rec = {"schema": SCHEMA_ROOT, "seq": seq + 1, "at": int(time.time()), "scope": scope_for(origin),
-                   "session": session, "role": role, "content": content,
-                   "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
-                   "model": {"id": info.get("model_id"), "sha256": info.get("model_sha256"),
-                             "edition": info.get("edition")},
-                   "prev": prev}
-            rec["hash"] = self._hash(rec)
-            with roots.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, sort_keys=True) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            self._update_branches(d, rec["seq"])
-            return rec
+        with self._scope_lock(scope_for(origin)):
+            return self._append_locked(origin, role, content, session)
+
+    def _append_locked(self, origin: str | None, role: str, content: str, session: str | None) -> dict:
+        """Write one record; the caller holds ``_scope_lock(scope_for(origin))``."""
+        d = self._scope_dir(origin)
+        roots = d / "roots.jsonl"
+        seq, prev = self._tail(roots)
+        info = self.model_info() or {}
+        rec = {"schema": SCHEMA_ROOT, "seq": seq + 1, "at": int(time.time()), "scope": scope_for(origin),
+               "session": session, "role": role, "content": content,
+               "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
+               "model": {"id": info.get("model_id"), "sha256": info.get("model_sha256"),
+                         "edition": info.get("edition")},
+               "prev": prev}
+        rec["hash"] = self._hash(rec)
+        with roots.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        self._update_branches(d, rec["seq"])
+        return rec
 
     def _update_branches(self, d: Path, seq: int) -> None:
         path = d / "branches.json"
@@ -216,8 +267,12 @@ class IdentityLayer:
         return self.verify_scope(scope_for(origin))
 
     def verify_scope(self, scope: str) -> dict:
+        if not (self.memory_dir / scope / "roots.jsonl").exists():
+            return {"ok": True, "records": 0, "head": GENESIS_HASH}
+        with self._scope_lock(scope):
+            records = self.scope_records(scope)
         prev, n = GENESIS_HASH, 0
-        for rec in self.scope_records(scope):
+        for rec in records:
             n += 1
             if rec.get("prev") != prev or rec.get("seq") != n or self._hash(rec) != rec.get("hash") \
                     or hashlib.sha256(str(rec.get("content", "")).encode()).hexdigest() != rec.get("content_sha256"):
@@ -229,7 +284,8 @@ class IdentityLayer:
         """Explicit, bounded recall of verified user statements in one trust domain.
 
         Historical statements are not proof of current facts. No model summaries,
-        cross-origin search, disk writes, or network requests are performed.
+        cross-origin search, journal writes, or network requests are performed. When a journal
+        exists, the read holds the scope lock so it never sees a half-written record.
         """
         if not isinstance(query, str) or not 1 <= len(query.strip()) <= 256:
             raise ValueError("recall query must contain 1–256 characters")
@@ -244,13 +300,15 @@ class IdentityLayer:
             try:
                 if roots.is_symlink() or roots.parent.is_symlink() or self.memory_dir.is_symlink():
                     return {**result, "status": "unavailable"}
-                with roots.open("rb") as stream:
-                    raw = stream.read(4 * 1024 * 1024 + 1)
+                if not roots.exists():
+                    return result
+                with self._scope_lock(scope), roots.open("rb") as stream:
+                    raw = stream.read(MAX_JOURNAL_BYTES + 1)
             except FileNotFoundError:
                 return result
             except OSError:
                 return {**result, "status": "unavailable"}
-            if len(raw) > 4 * 1024 * 1024:
+            if len(raw) > MAX_JOURNAL_BYTES:
                 return {**result, "status": "journal_limit"}
             prev = GENESIS_HASH
             best = []
@@ -297,24 +355,38 @@ class IdentityLayer:
     def forget_scope(self, scope: str) -> dict:
         """Delete one trust domain's journal and checkpoints at the owner's explicit request.
 
-        Only an existing scope name (as listed by ``scopes()``) is accepted, so a caller cannot
-        reach outside ``memory/``. Other scopes, the identity and consent settings are untouched;
-        turning the journal off is a separate choice and does not delete anything by itself.
+        Only a scope name (as listed by ``scopes()``) is accepted, so a caller cannot reach outside
+        ``memory/``. The erase holds the same interprocess scope lock as append, so it cannot
+        interleave with a running gateway's write. Symbolic links and non-regular files are refused
+        rather than followed or read. The record count is reported only when the journal is a
+        regular file within MAX_JOURNAL_BYTES; otherwise ``deleted_records`` is None (unknown).
+        Other scopes, the identity and consent settings are untouched; turning the journal off is a
+        separate choice and deletes nothing.
         """
-        if not isinstance(scope, str) or scope in ("", ".", "..") or "/" in scope or "\\" in scope:
+        if (not isinstance(scope, str) or not scope or scope.startswith(".") or "/" in scope
+                or "\\" in scope or "\x00" in scope):
             raise ValueError("forget requires a scope name listed by `memory stats`")
-        with self._lock:
-            if self.memory_dir.is_symlink():
-                raise ValueError("memory directory is a symbolic link; refusing to delete through it")
-            d = self.memory_dir / scope
-            if d.is_symlink() or not d.is_dir():
-                return {"scope": scope, "status": "absent", "deleted_records": 0}
-            roots = d / "roots.jsonl"
-            try:
-                count = sum(1 for line in roots.read_bytes().splitlines() if line.strip())
-            except FileNotFoundError:
-                count = 0
-            for name in ("roots.jsonl", "branches.json", "branches.tmp"):
+        if self.memory_dir.is_symlink():
+            raise ValueError("memory directory is a symbolic link; refusing to delete through it")
+        d = self.memory_dir / scope
+        try:
+            mode = os.lstat(d).st_mode
+        except FileNotFoundError:
+            return {"scope": scope, "status": "absent", "deleted_records": 0}
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"memory/{scope} is not a directory; refusing to delete it")
+        with self._scope_lock(scope):
+            names = ("roots.jsonl", "branches.json", "branches.tmp")
+            kinds = {}
+            for name in names:
+                try:
+                    kinds[name] = os.lstat(d / name).st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(kinds[name]):
+                    raise ValueError(f"memory/{scope}/{name} is not a regular file; refusing to delete it")
+            count = 0 if "roots.jsonl" not in kinds else self._bounded_count(d / "roots.jsonl")
+            for name in kinds:
                 try:
                     (d / name).unlink()
                 except FileNotFoundError:
@@ -325,6 +397,24 @@ class IdentityLayer:
                 pass
             return {"scope": scope, "status": "deleted", "deleted_records": count}
 
+    @staticmethod
+    def _bounded_count(roots: Path):
+        """Non-empty lines in a regular journal of at most MAX_JOURNAL_BYTES, else None."""
+        try:
+            fd = os.open(roots, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JOURNAL_BYTES:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(MAX_JOURNAL_BYTES + 1)
+            if len(data) > MAX_JOURNAL_BYTES:
+                return None
+            return sum(1 for line in data.splitlines() if line.strip())
+        finally:
+            os.close(fd)
 
 def extract_reply(payload: bytes, stream: bool) -> str:
     """Assistant text from an OpenAI-style response (JSON) or SSE stream, best effort."""

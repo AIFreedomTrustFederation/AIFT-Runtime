@@ -566,7 +566,10 @@ Implementation: `runtime/bootstrap/aetherion_bootstrap/identity.py` (PR #22), CL
   `integrity_failed` (exit 8) instead of results when any record fails verification. Recalled
   statements are historical, not verified facts, and nothing is written.
 * **Erase per scope.** `memory forget <scope>` (a name from `memory stats`) deletes that scope's
-  journal and checkpoints and nothing else. Turning the journal off stops new writes; it does
+  journal and checkpoints and nothing else. Symbolic links and non-regular files are refused, the
+  record count is reported only for a regular journal within 4 MiB (otherwise `null`), and erase
+  holds the same interprocess scope lock (`memory/.locks/<scope>.lock`) as append, verify and
+  recall, so it cannot interleave with a running gateway's write. Turning the journal off stops new writes; it does
   not delete what was kept. These are four separate capabilities: ephemeral session context
   (native app, never saved), persistent journal (opt-in), verified recall (explicit) and
   training (not implemented).
