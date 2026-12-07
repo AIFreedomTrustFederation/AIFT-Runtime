@@ -1,9 +1,22 @@
 # Android release signing — design, key custody and acceptance
 
-Status (2026-11-29): **design and disabled CI wiring only.** No APK exists yet (SPEC §7.1 is
-planned). No key, keystore, secret, variable, environment or repository setting has been
-created or changed. Everything below that touches a key is done **by the owner**, offline, after a
-separate approval.
+Status (2026-11-29): **policy approved; no production key exists.** CI
+(`.github/workflows/aetherion-android-app.yml`, PR #25) builds an **unsigned** release APK (artifact
+`aetherion-android-unsigned-apk`, the input of the signing workflow) and a **test-only** debug APK
+(`org.aift.aetherion.test`, signed with the runner's throwaway debug key, checked with
+`verify-apk.sh`). No key, keystore, secret, variable, environment or repository setting has been
+created or changed. Everything below that touches a production key is done **by the owner**,
+offline, after a separate approval.
+
+## Approved policy (operator, 2026-11-29)
+
+| Decision | Policy |
+| --- | --- |
+| Signing identity | Federation-owned Android production signing identity; self-managed (no mandatory Play App Signing). |
+| Where | Offline signing initially (`sign-apk.sh` on the owner's machine). CI signing stays disabled. |
+| Backup | §4 below. |
+| Application ID | `org.aift.aetherion`, subject to the compatibility check in `runtime/android/aetherion-app/README.md`. Open: `aift.org` is not Federation-owned; `com.aifreedomtrust.aetherion` is the recommended alternative, awaiting the owner's explicit choice. Android developer verification binds the ID to the production key at first registration, so decide before the first production-signed build. |
+| Distribution | GitHub (draft releases until a human publishes) first; optional F-Droid later; no mandatory Google Play dependency. |
 
 Implementation in AIFT-Runtime PR #22:
 
@@ -14,7 +27,8 @@ Implementation in AIFT-Runtime PR #22:
 | `runtime/android/signing/release-cert.sha256` | Placeholder for the public release-certificate fingerprint. Empty until the owner pins it. |
 | `.github/workflows/aetherion-android-sign.yml` | Manual dispatch only, and the job runs only if the repository variable `AETHERION_ANDROID_SIGNING` is `enabled` (it is not set, so the job is skipped). Uploads the signed APK only as a 7-day workflow artifact. |
 
-These scripts have not been run against a real APK (none exists, and the box has no Android SDK).
+The signing scripts are exercised by CI only against the test-signed debug APK; they have not
+signed a production APK.
 
 ## 1. Acceptance order
 
@@ -107,6 +121,7 @@ Alternative with less exposure: sign **offline** on the owner's machine with
 
 ## 8. Decisions for the owner
 
-1. Play App Signing (upload key) or self-managed key only.
-2. Sign in CI (enable the gate + environment with reviewers) or offline only.
-3. Final application id and who builds the APK (mobox integration, SPEC §7.1).
+1. ~~Play App Signing or self-managed key~~ — self-managed, approved.
+2. ~~Sign in CI or offline~~ — offline initially, approved.
+3. Final application id — open (see the policy table). The APK is built by this repository
+   (`runtime/android/aetherion-app`), not by a mobox integration.

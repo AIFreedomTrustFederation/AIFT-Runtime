@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import __version__
 from .service import LOOPBACK, generation_timeouts
 from .federation_evidence import PublicEvidence
+from . import os_automation
 
 MAX_BODY = 1024 * 1024
 PAIR_CODE_TTL = 120
@@ -326,6 +327,17 @@ def make_handler(state: GatewayState):
             ok, origin = self._gate()
             if not ok:
                 return
+            if self.path == "/aetherion/v1/os/automation":
+                # Separate opt-in: existing inference consent is not consent to disclose OS state.
+                if not os_automation.enabled_origin():
+                    return self._send(404, {"error": "OS status disabled", "code": "not_found"}, origin)
+                if origin != os_automation.enabled_origin():
+                    return self._send(403, {"error": "OS status origin not allowed", "code": "origin_not_allowed"}, origin)
+                token = self._token()
+                if (not token or hmac.compare_digest(_h(token), state.owner_hash)
+                        or not state.authorized(token, origin)):
+                    return self._send(401, {"error": "paired browser required", "code": "unauthorized"}, origin)
+                return self._send(200, os_automation.observe(), origin)
             if self.path == "/aetherion/v1/status":
                 state.detect_crash()
                 live = self._upstream_ready()
