@@ -16,15 +16,42 @@ MAX_BYTES = 2 * 1024 * 1024
 # Unauthenticated GitHub REST: 60 requests/hour per IP. A refresh makes up to 3 requests for each of
 # the 7 repositories (21), so a 30-minute cache keeps continuous use at <= 42 requests per hour.
 DEFAULT_TTL = 1800
+# GitHub's primary window is one hour, so a genuine reset is never further away than that. A
+# secondary-limit Retry-After is honoured up to the same bound. Anything else is not trusted.
+MAX_HOLD = 3600
+_EPOCH = re.compile(r"[0-9]{1,10}")   # ASCII digits only; 10 digits reach year 2286
+_SECONDS = re.compile(r"[0-9]{1,5}")
 _CAUGHT = (OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
 
 
-class RateLimited(ValueError):
-    """GitHub refused the request because the per-IP quota is used up (403/429, remaining 0)."""
+def parse_reset(value, now):
+    """A primary-limit reset epoch only if it is ASCII decimal, in the future and within MAX_HOLD."""
+    if not isinstance(value, str) or not _EPOCH.fullmatch(value):
+        return None
+    epoch = int(value)
+    return epoch if now < epoch <= now + MAX_HOLD else None
 
-    def __init__(self, reset_epoch):
+
+def parse_retry_after(value, now):
+    """Secondary-limit Retry-After in delta-seconds (1..MAX_HOLD) as an epoch; HTTP-dates are not trusted."""
+    if not isinstance(value, str) or not _SECONDS.fullmatch(value):
+        return None
+    seconds = int(value)
+    return int(now) + seconds if 0 < seconds <= MAX_HOLD else None
+
+
+class RateLimited(ValueError):
+    """GitHub refused the request because of a rate limit.
+
+    ``primary``: the per-IP hourly quota is used up (403/429 with x-ratelimit-remaining 0).
+    ``secondary``: an abuse/concurrency limit (403 with Retry-After, or 429). ``reset_epoch`` is a
+    validated epoch or None, in which case callers back off for one cache period instead.
+    """
+
+    def __init__(self, reset_epoch, kind="primary"):
         super().__init__("GitHub rate limit reached")
         self.reset_epoch = reset_epoch
+        self.kind = kind
 
 
 def fetch(path):
@@ -35,9 +62,13 @@ def fetch(path):
                      "Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28"})
         response = conn.getresponse()
-        if response.status in (403, 429) and response.getheader("x-ratelimit-remaining") == "0":
-            reset = response.getheader("x-ratelimit-reset") or ""
-            raise RateLimited(int(reset) if reset.isdigit() else None)
+        if response.status in (403, 429):
+            now = time.time()
+            if response.getheader("x-ratelimit-remaining") == "0":
+                raise RateLimited(parse_reset(response.getheader("x-ratelimit-reset"), now), "primary")
+            retry = response.getheader("retry-after")
+            if retry is not None or response.status == 429:
+                raise RateLimited(parse_retry_after(retry, now), "secondary")
         if response.status != 200:
             raise ValueError("GitHub HTTP " + str(response.status))
         data = response.read(MAX_BYTES + 1)
@@ -60,9 +91,17 @@ def repository_evidence(repo, get=fetch):
            "pull_requests": None, "workflow_runs": None, "errors": []}
 
     def limited(exc):
-        row["rate_limited_until"] = exc.reset_epoch
-        when = (datetime.fromtimestamp(exc.reset_epoch, timezone.utc).isoformat() if exc.reset_epoch else "unknown")
-        row["errors"].append(f"GitHub rate limit reached (unauthenticated: 60 requests/hour per IP); resets {when}")
+        # Never let a malformed or out-of-range reset abort the report.
+        epoch = exc.reset_epoch if type(exc.reset_epoch) is int and exc.reset_epoch > 0 else None
+        try:
+            when = datetime.fromtimestamp(epoch, timezone.utc).isoformat() if epoch else "unknown"
+        except (OverflowError, OSError, ValueError):
+            epoch, when = None, "unknown"
+        row["rate_limited_until"] = epoch
+        if getattr(exc, "kind", "primary") == "secondary":
+            row["errors"].append(f"GitHub secondary rate limit; retry after {when}")
+        else:
+            row["errors"].append(f"GitHub rate limit reached (unauthenticated: 60 requests/hour per IP); resets {when}")
 
     try:
         sha = get(base + "/branches/main")["commit"]["sha"]
@@ -140,10 +179,12 @@ class PublicEvidence:
                              "repositories": rows, "cached": False,
                              "limitations": ["No private repositories, deployment or device acceptance.",
                                              "Workflow runs are observations, not required-check or release approval."]}
-            resets = [r["rate_limited_until"] for r in rows if r.get("rate_limited_until")]
+            now = self.wall()
+            resets = [r["rate_limited_until"] for r in rows
+                      if type(r.get("rate_limited_until")) is int and now < r["rate_limited_until"] <= now + MAX_HOLD]
             if any("rate_limited_until" in r for r in rows):
-                # Back off until GitHub's reset (or one cache period if it did not say when).
-                self.hold_until = max(resets) if resets else self.wall() + self.ttl
+                # Back off until GitHub's validated reset, or one cache period if none was usable.
+                self.hold_until = max(resets) if resets else now + self.ttl
                 self.snapshot["rate_limited_until"] = int(self.hold_until)
             self.when = self.clock()
             return self.snapshot

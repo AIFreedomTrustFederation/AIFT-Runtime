@@ -1,11 +1,13 @@
 """Public evidence must not invent results or leave its fixed scope."""
 import sys
+import time
 from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime/bootstrap"))
 from aetherion_bootstrap import federation_evidence
-from aetherion_bootstrap.federation_evidence import PublicEvidence, REPOS, RateLimited, repository_evidence
+from aetherion_bootstrap.federation_evidence import (MAX_HOLD, PublicEvidence, REPOS, RateLimited,
+                                                     parse_reset, parse_retry_after, repository_evidence)
 
 SHA = "a" * 40
 
@@ -121,13 +123,15 @@ class HardeningTest(unittest.TestCase):
         self.assertIsNone(row["main_sha"])
         self.assertIn("main unavailable", row["errors"])
 
-    def test_real_fetch_detects_rate_limit_headers(self):
+    @staticmethod
+    def _fetch_with(status, headers):
         class Resp:
-            status = 403
-            headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1999999999"}
-
             def getheader(self, name):
-                return self.headers.get(name)
+                return headers.get(name)
+
+            def read(self, n):
+                return b"{}"
+        Resp.status = status
 
         class Conn:
             def __init__(self, *a, **k):
@@ -145,11 +149,73 @@ class HardeningTest(unittest.TestCase):
         real = federation_evidence.http.client.HTTPSConnection
         federation_evidence.http.client.HTTPSConnection = Conn
         try:
-            with self.assertRaises(RateLimited) as ctx:
-                federation_evidence.fetch("/repos/x")
+            return federation_evidence.fetch("/repos/x")
         finally:
             federation_evidence.http.client.HTTPSConnection = real
-        self.assertEqual(ctx.exception.reset_epoch, 1999999999)
+
+    def test_real_fetch_detects_rate_limit_headers(self):
+        reset = int(time.time()) + 600
+        with self.assertRaises(RateLimited) as ctx:
+            self._fetch_with(403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)})
+        self.assertEqual((ctx.exception.reset_epoch, ctx.exception.kind), (reset, "primary"))
+
+    def test_malformed_or_out_of_range_reset_headers_fall_back(self):
+        now = int(time.time())
+        for bad in ("9" * 400, "99999999999", str(now - 5), str(now + MAX_HOLD + 60), "-5", "",
+                    "1.5e9", " 1999999999", "\u0661\u0662\u0663", "0x7fffffff"):
+            with self.subTest(reset=bad):
+                with self.assertRaises(RateLimited) as ctx:
+                    self._fetch_with(403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": bad})
+                self.assertIsNone(ctx.exception.reset_epoch)
+
+    def test_secondary_limit_uses_bounded_retry_after(self):
+        before = int(time.time())
+        with self.assertRaises(RateLimited) as ctx:
+            self._fetch_with(403, {"x-ratelimit-remaining": "41", "retry-after": "60"})
+        self.assertEqual(ctx.exception.kind, "secondary")
+        self.assertTrue(before + 60 <= ctx.exception.reset_epoch <= int(time.time()) + 60)
+        for bad in ("0", "99999", "Wed, 21 Oct 2026 07:28:00 GMT", "60s"):
+            with self.subTest(retry_after=bad):
+                with self.assertRaises(RateLimited) as ctx:
+                    self._fetch_with(429, {"retry-after": bad})
+                self.assertIsNone(ctx.exception.reset_epoch)
+        with self.assertRaises(RateLimited) as ctx:
+            self._fetch_with(429, {})
+        self.assertEqual((ctx.exception.reset_epoch, ctx.exception.kind), (None, "secondary"))
+        with self.assertRaises(ValueError) as ctx:  # an ordinary 403 is not a rate limit
+            self._fetch_with(403, {"x-ratelimit-remaining": "41"})
+        self.assertNotIsInstance(ctx.exception, RateLimited)
+
+    def test_parsers_bound_values(self):
+        now = 1_800_000_000
+        self.assertEqual(parse_reset(str(now + 1), now), now + 1)
+        self.assertEqual(parse_reset(str(now + MAX_HOLD), now), now + MAX_HOLD)
+        self.assertIsNone(parse_reset(str(now), now))
+        self.assertIsNone(parse_reset(None, now))
+        self.assertEqual(parse_retry_after("1", now), now + 1)
+        self.assertIsNone(parse_retry_after(str(MAX_HOLD + 1), now))
+
+    def test_out_of_range_reset_never_aborts_the_report(self):
+        for value in (10 ** 30, -1, 2 ** 63, 1.5e9, "2000000000"):
+            with self.subTest(reset=value):
+                def limited(path, value=value):
+                    raise RateLimited(value)
+                wall = {"t": 1_800_000_000.0}
+                ev = PublicEvidence(limited, ttl=60, clock=lambda: 0.0, wall=lambda: wall["t"])
+                report = ev.report()  # must not raise OverflowError/OSError/ValueError
+                self.assertEqual(len(report["repositories"]), len(REPOS))
+                for row in report["repositories"]:
+                    self.assertIsNone(row["rate_limited_until"])
+                    self.assertIn("resets unknown", row["errors"][0])
+                self.assertEqual(report["rate_limited_until"], int(wall["t"]) + 60, "TTL fallback")
+
+    def test_far_future_reset_is_capped_by_the_report(self):
+        wall = 1_800_000_000
+
+        def limited(path):
+            raise RateLimited(wall + 10 * MAX_HOLD)
+        ev = PublicEvidence(limited, ttl=60, clock=lambda: 0.0, wall=lambda: wall)
+        self.assertEqual(ev.report()["rate_limited_until"], wall + 60)
 
 
 class RouteTest(unittest.TestCase):
