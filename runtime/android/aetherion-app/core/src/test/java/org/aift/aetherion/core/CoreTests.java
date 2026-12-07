@@ -40,6 +40,7 @@ public final class CoreTests {
         run("native cancellation: stalled upstream, other request unaffected, pre-cancel", StreamTests::cancellation);
         run("native stream bounds: stall, duration, reply bytes, line bytes, incomplete, HTTP", StreamTests::bounds);
         run("chat turn: exactly-once release, refusal, consent and clear respected", StreamTests::turns);
+        run("prompt limit is known from the installed model before the runtime exists", () -> configuredPromptBudget(catalogJson));
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
         run("deferred startup schedule matches resources.readiness_delays", CoreTests::readiness);
@@ -184,6 +185,17 @@ public final class CoreTests {
         rejects(() -> Json.parse("{} x"), "trailing data");
         rejects(() -> Json.parse("[01]"), "leading zero");
         rejects(() -> Json.parse("{\"a\":\"\u0001\"}"), "control char");
+    }
+
+    static void configuredPromptBudget(String text) {
+        Catalog c = Catalog.parse(text);
+        for (Model m : c.models) {
+            for (long available : new long[]{0, 1024, 2048, 8192, 65536}) {
+                Admission.Launch l = Admission.launch(m, new Admission.Device(true, "arm64", 8192, available, 20000));
+                eq(l.context, Admission.androidContext(m), m.id + " context does not depend on memory (" + available + ")");
+            }
+            check(NativeChat.promptBudget(Admission.androidContext(m)) > 0, m.id + " has a usable prompt limit");
+        }
     }
 
     static void catalog(String text) {

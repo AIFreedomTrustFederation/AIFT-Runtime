@@ -72,7 +72,12 @@ public final class AetherionService extends Service {
         volatile String chatPrompt, chatReply, chatError;
         /** The current native request's id and truthful phase: queued, generating, stopping, then its outcome. */
         volatile String chatRequestId, chatPhase;
+        /** Unsent composer text, kept in memory only so it survives activity recreation; never stored. */
+        volatile String chatDraft;
         volatile boolean chatBusy, chatUseContext;
+        /** Send was dispatched and the service has not yet accepted or refused it. */
+        volatile boolean chatDispatching;
+        volatile long chatDispatchedAt;
         volatile int chatBudget, chatIncludedPairs;
         volatile long pairingExpires;
     }
@@ -113,6 +118,29 @@ public final class AetherionService extends Service {
             clearChatContext();
         }
     }
+
+    /** The verified installed model, or null. Usable from the activity without starting the service. */
+    static Model installedModel(Context c) {
+        SharedPreferences p = c.getSharedPreferences("aetherion", Context.MODE_PRIVATE);
+        String id = p.getString("installed_model", null);
+        if (id == null) return null;
+        try (InputStream in = c.getAssets().open("aetherion-models.v1.json")) {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+            Model m = Catalog.parse(b.toString(StandardCharsets.UTF_8.name())).byId(id);
+            return m != null && m.sha256.equals(p.getString("installed_sha256", "")) ? m : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The exact prompt limit the installed model will run with, known without building or loading it. */
+    static void primeChatBudget(Context c) {
+        Model m = installedModel(c);
+        STATUS.chatBudget = m == null ? 0 : NativeChat.promptBudget(Admission.androidContext(m));
+    }
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile SupervisedRuntime runtime;
     private volatile Gateway gateway;
@@ -135,13 +163,17 @@ public final class AetherionService extends Service {
         if (serviceWork == null) {
             serviceWork = UpdateApplication.MAINTENANCE.tryRuntime();
             if (serviceWork == null) {
-                if (intent != null && ACTION_CHAT.equals(intent.getAction()) && !STATUS.chatBusy) {
-                    STATUS.chatPrompt = intent.getStringExtra(EXTRA_PROMPT);
-                    STATUS.chatIncludedPairs = 0;
-                    STATUS.chatReply = null;
-                    STATUS.chatRequestId = null;
-                    STATUS.chatPhase = "not admitted";
-                    STATUS.chatError = "Aetherion is preparing an update. Try again shortly.";
+                if (intent != null && ACTION_CHAT.equals(intent.getAction())) {
+                    // Refused: the unsent draft stays in the composer for a retry.
+                    STATUS.chatDispatching = false;
+                    if (!STATUS.chatBusy) {
+                        STATUS.chatPrompt = intent.getStringExtra(EXTRA_PROMPT);
+                        STATUS.chatIncludedPairs = 0;
+                        STATUS.chatReply = null;
+                        STATUS.chatRequestId = null;
+                        STATUS.chatPhase = "not admitted";
+                        STATUS.chatError = "Aetherion is preparing an update. Try again shortly.";
+                    }
                 }
                 stopSelf(startId);
                 return START_NOT_STICKY;
@@ -149,6 +181,7 @@ public final class AetherionService extends Service {
             worker.scheduleWithFixedDelay(this::tick, 30, 30, TimeUnit.SECONDS);
             if (installed() != null && STATUS.state == RuntimeState.UNINITIALIZED)
                 set(RuntimeState.IDLE, "ready to start");
+            primeChatBudget(this);
         }
         String action = intent == null ? null : intent.getAction();
         if (ACTION_SETUP.equals(action)) worker.execute(this::setup);
@@ -157,6 +190,9 @@ public final class AetherionService extends Service {
         else if (ACTION_CHAT.equals(action) && !STATUS.chatBusy) {
             String prompt = intent.getStringExtra(EXTRA_PROMPT);
             STATUS.chatBusy = true;
+            STATUS.chatDispatching = false;
+            // Accepted: the draft that was sent is consumed (a newer edit is left alone).
+            if (prompt != null && prompt.equals(STATUS.chatDraft)) STATUS.chatDraft = null;
             STATUS.chatPrompt = prompt;
             STATUS.chatReply = null;
             STATUS.chatError = null;
@@ -168,6 +204,7 @@ public final class AetherionService extends Service {
             STATUS.chatPhase = "queued";
             worker.execute(() -> chat(prompt, include, req));
         }
+        else if (ACTION_CHAT.equals(action)) STATUS.chatDispatching = false; // busy: not accepted, draft kept
         else if (ACTION_STOP.equals(action)) {
             // Stop our own native request now rather than queueing the unload behind it.
             NativeStream.Request r = activeChat;
@@ -277,20 +314,14 @@ public final class AetherionService extends Service {
             set(RuntimeState.ERROR, "verified model saved, but its selection could not be recorded");
             return;
         }
+        primeChatBudget(this);
         set(RuntimeState.IDLE, (r.reused ? "model already present and verified" : "model downloaded and verified")
             + (ch.launchAdmissibleNow ? "" : "; not enough free memory to start it right now"));
     }
 
     // --- runtime ----------------------------------------------------------------------------
     private Model installed() {
-        String id = prefs().getString("installed_model", null);
-        if (id == null) return null;
-        try {
-            Model m = Catalog.parse(asset("aetherion-models.v1.json")).byId(id);
-            return m != null && m.sha256.equals(prefs().getString("installed_sha256", "")) ? m : null;
-        } catch (IOException | RuntimeException e) {
-            return null;
-        }
+        return installedModel(this);
     }
 
     /** Build the runtime for the installed model (once) with full re-admission before every load. */
@@ -558,6 +589,7 @@ public final class AetherionService extends Service {
         STATUS.chatReply = null;
         STATUS.chatError = null;
         STATUS.chatBudget = 0;
+        STATUS.chatDraft = null;
         set(RuntimeState.UNINITIALIZED, "all Aetherion data on this device was deleted");
         stopSelf();
     }
