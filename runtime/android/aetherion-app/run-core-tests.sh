@@ -13,3 +13,9 @@ java -cp "$out" org.aift.aetherion.core.CoreTests \
   "$here/core/src/test/resources/parity-vectors.json" \
   "$repo/tests/fixtures/fake_llama_server.py" \
   "$repo/tests/gateway_contract.py"
+
+# Signed update metadata and bounded APK verification (no network or Android SDK).
+java -cp "$out" org.aift.aetherion.core.UpdatePolicyTests
+
+# Atomic admission for active runtime work and installation preparation.
+java -cp "$out" org.aift.aetherion.core.MaintenanceGateTests

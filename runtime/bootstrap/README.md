@@ -28,6 +28,8 @@ $B install --manifest M.json [--accept-license ID] [--verify]
 $B serve   [--allow-origin https://example]   # foreground: llama-server + gateway (for service managers)
 $B start | status | selftest | stop | rollback
 $B unit systemd|launchd|windows # print a service definition for review
+$B update --manifest R --manifest M  # install what the manifests now choose; always verified, kept on failure
+$B doctor [--repair]             # check current + previous slots; --repair switches back to a healthy previous one
 $B acceptance [--archive F --attest] [--idle-seconds 20] [--memory-write-test]
                                 # device acceptance of the installed slot → evidence record
 ```
@@ -37,7 +39,27 @@ kill) the gateway records it (`recovered_crashes` in `/aetherion/v1/status`), re
 the next authorized model request reloads it with the same SHA-256, admission and self-test checks
 as an idle reload. Only the recorded PID running the recorded binary is ever signalled.
 
+**Updates, recovery, rollback.** `update` compares the manifests' choice for this device with the
+installed model and runtime digests; if either differs it runs `install --verify`, so the new slot
+is activated only after a real load and generation, and the current one stays active if that
+fails. `doctor` re-hashes the current and previous slots' model bytes and checks the runtime
+binary and licence file; `doctor --repair` (or `serve --auto-recover` before starting) switches
+back to the previous slot when the current one is damaged and the previous one verifies. Neither
+command stops a running runtime (they refuse with exit 9), and nothing is ever deleted: damaged
+files are kept for inspection. `rollback` remains the manual one-step switch. Normal startup and reload
+also check the executable digest before launch. Slots installed before executable digests were
+recorded require an explicit verified reinstall; the launcher neither backfills trust nor changes state.
+
 Device acceptance: see `runtime/android/acceptance/README.md`.
+
+**Experimental calibration (shadow mode).** Every successful load records the llama-server's peak
+resident memory (VmHWM), context and the memory available before it started, per model digest
+(newest 21 kept). `$B calibration` reports what a calibrated requirement (largest observed peak ×
+1.25 + the OS/service reserve) *would* decide next to what production admission *did* decide.
+Evidence counts as sufficient only with ≥ 5 samples on ≥ 2 days whose peaks agree within 20 %.
+The report is advisory: no start, serve, install or gateway path reads it, and the 2048 MiB
+Android floor stays authoritative until an approved, reviewed change backed by physical
+acceptance records replaces it.
 
 Ports: llama-server `127.0.0.1:18080` (API key required, browser CORS disabled); gateway
 `127.0.0.1:8796` (the only browser-facing endpoint). The legacy `127.0.0.1:8080` server
