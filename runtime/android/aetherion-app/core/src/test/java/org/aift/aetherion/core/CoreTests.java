@@ -40,6 +40,8 @@ public final class CoreTests {
         run("native cancellation: stalled upstream, other request unaffected, pre-cancel", StreamTests::cancellation);
         run("native stream bounds: stall, duration, reply bytes, line bytes, incomplete, HTTP", StreamTests::bounds);
         run("chat turn: exactly-once release, refusal, consent and clear respected", StreamTests::turns);
+        run("expiry or Stop before a buffered [DONE] is never COMPLETED or recorded", StreamTests::expiryBeforeDone);
+        run("Stop during slow admission: no generation, released exactly once", StreamTests::cancelDuringAdmission);
         run("prompt limit is known from the installed model before the runtime exists", () -> configuredPromptBudget(catalogJson));
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));

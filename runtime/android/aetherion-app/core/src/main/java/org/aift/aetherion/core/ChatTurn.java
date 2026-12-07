@@ -36,10 +36,15 @@ public final class ChatTurn {
         if (why != null) return new Outcome(why, null, false);
         try {
             NativeStream.Result r;
-            try {
-                r = generator.generate(plan, req, sink);
-            } catch (RuntimeException e) {
-                r = NativeStream.failed(req, e.getMessage() == null ? "local generation failed" : e.getMessage());
+            if (req.cancelled()) {
+                // Stopped while admission was loading or waiting: never start generation.
+                r = NativeStream.failed(req, "stopped before it started");
+            } else {
+                try {
+                    r = generator.generate(plan, req, sink);
+                } catch (RuntimeException e) {
+                    r = NativeStream.failed(req, e.getMessage() == null ? "local generation failed" : e.getMessage());
+                }
             }
             boolean recorded = recordInSession && r.completed() && session.record(plan, prompt, r.text);
             return new Outcome(null, r, recorded);

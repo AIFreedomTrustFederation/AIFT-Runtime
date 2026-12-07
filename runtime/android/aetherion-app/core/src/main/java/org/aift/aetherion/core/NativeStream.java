@@ -224,7 +224,8 @@ public final class NativeStream {
     }
 
     private static Result finish(Request req, StringBuilder text, Double[] timings) {
-        if (req.cancelled()) return result(req, Outcome.CANCELLED, text, "stopped by you", timings);
+        // A [DONE] already buffered when Stop or the deadline fired is not a completed reply.
+        if (req.cancelled() || req.expired) return interrupted(req, text, timings);
         if (text.toString().trim().isEmpty()) return result(req, Outcome.FAILED, text, "empty reply", timings);
         return result(req, Outcome.COMPLETED, text, null, timings);
     }

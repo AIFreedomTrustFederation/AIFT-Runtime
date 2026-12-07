@@ -219,9 +219,84 @@ final class StreamTests {
         }
     }
 
+    /** The deadline fires while [DONE] is already buffered: the reply is not COMPLETED or journaled. */
+    static void expiryBeforeDone() throws Exception {
+        try (Upstream up = new Upstream(200, (body, out) -> {
+            // One write, so "[DONE]" is already in the client's buffer when the first piece arrives.
+            String piece = "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n";
+            out.write((piece + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        })) {
+            NativeStream.Request req = new NativeStream.Request();
+            NativeStream.Result res = NativeStream.run(up.port(), "fixture", BODY, req, t -> req.expire(), FAST);
+            CoreTests.eq(NativeStream.Outcome.TIMED_OUT, res.outcome, "expired before [DONE] was processed");
+            CoreTests.check(!res.completed(), "an expired reply is never completed");
+        }
+        // Same for Stop: a buffered [DONE] after cancel() is CANCELLED, not COMPLETED.
+        try (Upstream up = new Upstream(200, (body, out) -> {
+            out.write(("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n")
+                .getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        })) {
+            NativeStream.Request req = new NativeStream.Request();
+            NativeStream.Result res = NativeStream.run(up.port(), "fixture", BODY, req, t -> req.cancel(), FAST);
+            CoreTests.eq(NativeStream.Outcome.CANCELLED, res.outcome, "cancelled before [DONE] was processed");
+        }
+        // And through a chat turn: the expired reply never enters session context.
+        NativeChat.Session session = new NativeChat.Session();
+        Counting rt = new Counting(null);
+        try (Upstream up = new Upstream(200, (body, out) -> {
+            out.write(("data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n")
+                .getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        })) {
+            NativeStream.Request req = new NativeStream.Request();
+            ChatTurn.Outcome o = ChatTurn.run(rt, (p, r, sink) -> NativeStream.run(up.port(), "fixture", BODY, r, sink, FAST),
+                session, session.plan("q", 512, true), "q", true, req, t -> req.expire());
+            CoreTests.check(!o.recorded && session.size() == 0, "expired reply not recorded");
+            CoreTests.eq(1, rt.released.get(), "expired turn released once");
+        }
+    }
+
+    /** Stop pressed while admission is still loading the model: no generation, released once. */
+    static void cancelDuringAdmission() throws Exception {
+        CountDownLatch inAcquire = new CountDownLatch(1), proceed = new CountDownLatch(1);
+        AtomicInteger generated = new AtomicInteger();
+        // Counting's own acquired/released counters record admission; acquire() blocks like a model load.
+        Counting slow = new Counting(null) {
+            @Override public String acquire() {
+                inAcquire.countDown();
+                try {
+                    proceed.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return super.acquire();
+            }
+        };
+        NativeChat.Session session = new NativeChat.Session();
+        NativeStream.Request req = new NativeStream.Request();
+        AtomicReference<ChatTurn.Outcome> out = new AtomicReference<>();
+        Thread t = new Thread(() -> out.set(ChatTurn.run(slow, (p, r, s) -> {
+            generated.incrementAndGet();
+            return NativeStream.failed(r, "should not run");
+        }, session, session.plan("q", 512, true), "q", true, req, x -> {})));
+        t.start();
+        CoreTests.check(inAcquire.await(10, TimeUnit.SECONDS), "turn reached admission");
+        CoreTests.check(req.cancel(), "Stop accepted during admission");
+        proceed.countDown();
+        t.join(10_000);
+        CoreTests.check(!t.isAlive(), "turn returned");
+        CoreTests.eq(NativeStream.Outcome.CANCELLED, out.get().result.outcome, "cancelled outcome");
+        CoreTests.eq(0, generated.get(), "generation never started");
+        CoreTests.eq(1, slow.acquired.get(), "admitted once");
+        CoreTests.eq(1, slow.released.get(), "admitted turn released exactly once");
+        CoreTests.check(!out.get().recorded && session.size() == 0, "nothing recorded");
+    }
+
     // --- admission and session ------------------------------------------------------------------
 
-    static final class Counting implements Gateway.Runtime {
+    static class Counting implements Gateway.Runtime {
         final AtomicInteger acquired = new AtomicInteger(), released = new AtomicInteger();
         final String refuse;
         Counting(String refuse) { this.refuse = refuse; }
