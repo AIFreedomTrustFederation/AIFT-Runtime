@@ -184,3 +184,33 @@ The Living Spectrum, Green Zone, Eternal Breath, awakening of imagination, parad
 Repository application (proposed): Apply bounded creative inquiry and Green Zone context to genuine local/provider inference, streaming, cancellation, resource accounting and evidence return; preserve model provenance, offline and unavailable semantics, native acceptance and human control.
 
 Before implementation, inspect existing contracts and reuse their owners; distinguish proposed, adopted, implemented, verified and operational states. Do not create duplicate engines, fake operational evidence, or bypass independent acceptance or protected integration. Reconcile references to the reviewed canonical version before adoption.
+
+## V43 human-approval reconciliation (documentation only)
+
+Status: 2026-12-08 reconciliation against ledger #82 and live PR head ebbee82e55efffe958a5119a806baa0ba2524b1e. Documentation only: this adds the classification below and changes no code, behavior, permissions, rulesets, required checks, release hold, consent, privacy, attribution, licensing or opt-out. The PR stays a draft and is not merged. No production activation or independent acceptance is claimed.
+
+### Findings (policy instances)
+
+| File:lines | Gate / finding | Class | Disposition |
+|---|---|---|---|
+| `README.md:141` | Routine reversible operations (documentation corrections, diagnostics, tests, safe synchronization) may run without per-action approval under standing operator delegation, repository permissions and automated checks; escalate major doctrinal/constitutional revisions, trust-identity/governing-authority changes, security-sensitive policy changes, destructive resets and other high-impact operations. | A0/A1/A2/A3 | Retained. This is an explicit proportionality/standing-authorization matrix, not a blanket gate; it also states the scripts do not implement the classification. |
+| `README.md:144` | aetherion-operator-authorizer converts supplied controlled_actions into operator_approved without checking human confirmation; SHA-256 labels are derived from local action fields and are not evidence of independently approved execution. | A2/A3 | Retained. Evidence boundary; no claim of authenticated consent. |
+| `docs/aetherion-bootstrap/ANDROID-SIGNING.md:94` | Every Android signing run needs a human approval via the job environment. | A2/A3 | Retained. Credential/release signing hold. |
+| `docs/capability-credentials.md:9` | Do not use the capability broker to bypass established authorization, human approval or deployment gates; approval record digests are integrity fingerprints, not signatures of human authorization; require authenticated enrollment, verified authority, explicit consent and exact-resource authorization. | A2/A3 | Retained. Credential/sovereignty hold. |
+| `runtime/intelligence/patch-planner-v2.py:66` | Example 'quantum-vault' plan sets approval_required=True. | A2/A3 | Retained with scope note: this is a code-level fail-closed example fixture, not repository-wide policy; documentation-only change does not alter it. |
+
+Class key: A0 routine engineering, automated verification sufficient; A1 routine engineering with review/tests but no substantive human authorization; A2 sensitive, requiring explicit standing authorization, independent verification and predefined limits; A3 sovereign, covering constitutional change, new financial authority, expanded agent privileges, private-information disclosure without consent, destructive canonical operations and binding legal commitments.
+
+### Scope
+
+4 files with approval-language hits; 5 policy/evidence instances classified. Human-approval mentions outside the policy files are prose, creative, UI or data-schema notes, not approval gates. The full machine-readable inventory (506 lines / 306 files) is in the V43 scratch ledger; this section records the policy instances that govern the repository.
+
+### Preserved
+
+- Local-first, offline/unavailable semantics, model provenance, native acceptance and release signing preserved.
+- No production signing, deployment or agent-privilege change.
+
+### Non-claims
+
+- No merge, no deploy, no production change, no ruleset or required-check change, and no independent acceptance.
+- This commit is documentation-only; it does not enact runtime policy, grant authority or publish/deploy anything.
