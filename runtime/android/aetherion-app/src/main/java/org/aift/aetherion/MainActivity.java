@@ -45,7 +45,7 @@ public final class MainActivity extends Activity {
     private SpectralTreeView tree;
     private EditText composer;
     private Switch sessionContext;
-    private Button sendChat, clearChat;
+    private Button sendChat, stopChat, clearChat;
     private TextView chatStatus, chatExchange;
     private boolean calm;
     private CheckBox license;
@@ -114,6 +114,29 @@ public final class MainActivity extends Activity {
         runtime.addView(detail);
         runtime.addView(button("Start local intelligence", SpectralPhase.GREENSHIFT, v -> send(AetherionService.ACTION_START)));
         runtime.addView(button("Stop / rest", SpectralPhase.REDSHIFT, v -> send(AetherionService.ACTION_STOP)));
+
+        LinearLayout setup = panel(col, "FOUNDATION · SETUP", SpectralPhase.REDSHIFT);
+        setup.addView(text("First check this device. Review the selected model licence before downloading. If the selected model changes, review and accept its licence separately. Watch Local Runtime above for progress and recovery guidance.", 14));
+        license = new CheckBox(this);
+        license.setTextColor(INK);
+        license.setMinHeight(dp(48));
+        setup.addView(license);
+        setup.addView(button("Check device / set up model", SpectralPhase.SACRAL, v -> {
+            MaintenanceGate.Lease lease = UpdateApplication.MAINTENANCE.tryWork();
+            if (lease == null) {
+                updatePreparing();
+                return;
+            }
+            try {
+                if (candidate != null && license.isChecked() &&
+                    !getSharedPreferences("aetherion", MODE_PRIVATE).edit()
+                    .putString("license_accepted:" + candidate.id, candidate.licenseId).commit()) {
+                    Toast.makeText(this, "Could not save model licence choice.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                send(AetherionService.ACTION_SETUP);
+            } finally { lease.close(); }
+        }));
 
         LinearLayout intelligence = panel(col, "INTELLIGENCE", SpectralPhase.BLUESHIFT);
         intelligence.addView(text("Ask your local model. Session context is optional and is never saved as conversation memory.", 14));
@@ -195,6 +218,12 @@ public final class MainActivity extends Activity {
             } finally { lease.close(); }
         });
         intelligence.addView(sendChat);
+        stopChat = button("Stop this reply", SpectralPhase.REDSHIFT, v -> {
+            if (!AetherionService.cancelChat(AetherionService.STATUS.chatRequestId)) stopChat.setEnabled(false);
+        });
+        stopChat.setContentDescription("Stop only the reply that is being generated now");
+        stopChat.setVisibility(View.GONE);
+        intelligence.addView(stopChat);
         clearChat = button("Clear exchange and session context", SpectralPhase.INDIGO, v -> {
             AetherionService.Status s = AetherionService.STATUS;
             if (!s.chatBusy && !s.chatDispatching) {
@@ -202,6 +231,7 @@ public final class MainActivity extends Activity {
                 s.chatPrompt = null;
                 s.chatReply = null;
                 s.chatError = null;
+                s.chatPhase = null;
                 s.chatDraft = null;
                 composer.setText("");
                 setIfChanged(chatExchange, "");
@@ -212,29 +242,6 @@ public final class MainActivity extends Activity {
         reply = text("", 15);
         reply.setTextIsSelectable(true);
         intelligence.addView(reply);
-
-        LinearLayout setup = panel(col, "FOUNDATION · SETUP", SpectralPhase.REDSHIFT);
-        setup.addView(text("Check device resources, review the model license, then download and verify the model.", 14));
-        license = new CheckBox(this);
-license.setTextColor(INK);
-        license.setMinHeight(dp(48));
-        setup.addView(license);
-        setup.addView(button("Set up device and model", SpectralPhase.SACRAL, v -> {
-            MaintenanceGate.Lease lease = UpdateApplication.MAINTENANCE.tryWork();
-            if (lease == null) {
-                updatePreparing();
-                return;
-            }
-            try {
-                if (candidate != null && license.isChecked() &&
-                    !getSharedPreferences("aetherion", MODE_PRIVATE).edit()
-                    .putString("license_accepted:" + candidate.id, candidate.licenseId).commit()) {
-                    Toast.makeText(this, "Could not save model licence choice.", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                send(AetherionService.ACTION_SETUP);
-            } finally { lease.close(); }
-        }));
 
         LinearLayout ownership = panel(col, "SOVEREIGNTY · DEVICE CONTROL", SpectralPhase.SOLAR);
         ownership.addView(button("Export diagnostics", SpectralPhase.INDIGO, v -> {
@@ -291,10 +298,14 @@ license.setTextColor(INK);
         ((UpdateApplication) getApplication()).offer();
         AetherionService.Status s = AetherionService.STATUS;
         if (s.modelId != null && (candidate == null || !candidate.id.equals(s.modelId))) {
+            // A checked box for one model must never carry consent to another model.
+            license.setChecked(false);
             candidate = defaultCandidate(); // setup chose a model for this device: show its licence
             if (candidate != null) {
                 license.setVisibility(View.VISIBLE);
                 license.setText("I accept the " + candidate.licenseId + " licence of " + candidate.name + " (" + candidate.licenseUrl + ")");
+            } else {
+                license.setVisibility(View.GONE);
             }
         }
         SpectralPhase phase = SpectralPhase.forState(s.state);
@@ -325,21 +336,34 @@ license.setTextColor(INK);
         if (s.chatDraft == null && composer.length() > 0) composer.setText("");
         boolean waiting = s.chatBusy || s.chatDispatching;
         sendChat.setEnabled(!waiting);
+        sendChat.setVisibility(s.chatBusy ? View.GONE : View.VISIBLE);
+        stopChat.setVisibility(s.chatBusy ? View.VISIBLE : View.GONE);
+        stopChat.setEnabled(s.chatBusy && !"stopping".equals(s.chatPhase));
         clearChat.setEnabled(!waiting);
         sessionContext.setEnabled(!waiting);
         if (sessionContext.isChecked() != s.chatUseContext) sessionContext.setChecked(s.chatUseContext);
         // chatBudget is primed from the verified installed model (primeChatBudget), so zero means
         // no model is installed rather than "runtime not created yet".
-        setIfChanged(chatStatus, s.chatBusy ? "Local request in progress. Stop is queued until it returns."
+        setIfChanged(chatStatus, s.chatBusy ? phaseText(s.chatPhase) + " · Stop ends only this reply."
             : s.chatDispatching ? "Sending to the local runtime…"
             : s.chatBudget > 0 ? "Local prompt limit: " + s.chatBudget + " UTF-8 bytes."
             : "Set up a model first.");
         String exchange = s.chatPrompt == null ? "" : "You\n" + s.chatPrompt;
-        if (s.chatReply != null) exchange += "\n\nAetherion\n" + s.chatReply
+        if (s.chatReply != null) exchange += "\n\nAetherion" + (s.chatBusy ? " (generating…)" : "") + "\n" + s.chatReply
             + "\n\nPrevious complete exchanges included: " + s.chatIncludedPairs;
+        if (!s.chatBusy && s.chatPhase != null && !"complete".equals(s.chatPhase) && s.chatPrompt != null)
+            exchange += "\n\nReply " + s.chatPhase + (s.chatReply != null ? "; this partial reply is not added to session context." : ".");
         if (s.chatError != null) exchange += "\n\nLocal request could not complete: " + s.chatError;
         setIfChanged(chatExchange, exchange);
-        ui.postDelayed(this::refresh, 1000);
+        // Refresh often only while a reply is streaming; otherwise once a second to save battery.
+        ui.postDelayed(this::refresh, s.chatBusy ? 250 : 1000);
+    }
+
+    private static String phaseText(String phase) {
+        if ("queued".equals(phase)) return "Waiting to start locally";
+        if ("generating".equals(phase)) return "Generating locally";
+        if ("stopping".equals(phase)) return "Stopping this reply";
+        return "Local request in progress";
     }
 
     private static String label(RuntimeState st) {

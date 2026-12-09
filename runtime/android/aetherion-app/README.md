@@ -20,7 +20,7 @@ physical device.** No production signature exists yet.
 | Your data | Everything stays in the app's private storage (`allowBackup=false`). "Export diagnostics" shares a JSON status summary; "Delete all Aetherion data" removes the model, keys, logs and settings. |
 
 Not in this slice (next milestones): persistent Fibonacci memory journal (the Termux gateway's
-identity layer is not ported yet), streaming chat UI, in-app upgrades and rollback, F-Droid
+identity layer is not ported yet), in-app upgrades and rollback, F-Droid
 metadata, an emulator or device run in CI.
 
 ## Build and test
