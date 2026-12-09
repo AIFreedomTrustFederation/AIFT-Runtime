@@ -129,6 +129,9 @@ public final class CoreTests {
         eq(9, SpectralPhase.values().length, "seven movements and two endpoints");
         int[] colors = SpectralPhase.crownToRoot();
         eq(0xFFFFFFFF, colors[0], "white crown");
+        eq(0xFF800080, colors[1], "deep purple immediately below white");
+        eq(0xFF24118F, colors[2], "indigo transition above blue");
+        eq("Purpleshift", SpectralPhase.VIOLET.title, "visible purple label");
         eq(0xFF000000, colors[8], "black origin");
         eq(0xFFB00020, colors[7], "deep red root");
         eq(0xFF00852C, colors[4], "green heart");
