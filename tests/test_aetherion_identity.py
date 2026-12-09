@@ -140,6 +140,53 @@ class MemoryTests(unittest.TestCase):
             roots.write_text("[" * 200000 + "]" * 200000 + "\n")
             self.assertEqual(layer.recall(None, "garden")["status"], "integrity_failed")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFO support")
+    def test_recall_verify_and_tail_refuse_fifo_without_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            roots.unlink()
+            os.mkfifo(roots)
+            code = (
+                "import sys, json\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from aetherion_bootstrap import identity\n"
+                "layer = identity.IdentityLayer(Path(sys.argv[2]), journal=True)\n"
+                "print(json.dumps(layer.recall(None, 'fixture')))\n"
+                "print(json.dumps(layer.verify(None)))\n"
+                "try:\n"
+                "    layer.append(None, 'user', 'fixture')\n"
+                "except OSError:\n"
+                "    print('append refused')\n"
+            )
+            result = subprocess.run([sys.executable, "-I", "-c", code,
+                                     str(ROOT / "runtime" / "bootstrap"), str(home)],
+                                    capture_output=True, text=True, timeout=10, check=True)
+            lines = result.stdout.splitlines()
+            self.assertEqual(json.loads(lines[0])["status"], "unavailable")
+            self.assertFalse(json.loads(lines[1])["ok"])
+            self.assertEqual(lines[2], "append refused")
+
+    def test_recall_verify_and_tail_refuse_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            target = home / "outside.txt"
+            target.write_bytes(roots.read_bytes())
+            original = target.read_bytes()
+            roots.unlink()
+            roots.symlink_to(target)
+            self.assertEqual(layer.recall(None, "fixture")["status"], "unavailable")
+            self.assertFalse(layer.verify(None)["ok"])
+            with self.assertRaises(OSError):
+                layer.append(None, "user", "must not write")
+            self.assertEqual(target.read_bytes(), original)
+
     def test_recall_limit_and_no_write(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

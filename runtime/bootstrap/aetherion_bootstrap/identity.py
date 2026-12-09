@@ -157,14 +157,61 @@ class IdentityLayer:
         body = {k: v for k, v in record.items() if k != "hash"}
         return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
+    @contextmanager
+    def _open_roots_read(self, roots: Path):
+        """Open only a regular journal, without following a final symlink or blocking on a FIFO.
+
+        On POSIX, anchor the two directory lookups to directory descriptors. Platforms
+        without dir_fd support use checked paths and compare the opened file identity.
+        The caller retains its existing scope-lock and read-size policy.
+        """
+        scope = roots.parent.name
+        if roots.parent.parent != self.memory_dir or scope in ("", ".", ".."):
+            raise OSError("invalid journal scope")
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+            dirflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            memory_fd = os.open(self.memory_dir, dirflags)
+            try:
+                scope_fd = os.open(scope, dirflags, dir_fd=memory_fd)
+                try:
+                    fd = os.open(roots.name, flags, dir_fd=scope_fd)
+                finally:
+                    os.close(scope_fd)
+            finally:
+                os.close(memory_fd)
+        else:
+            for directory in (self.memory_dir, roots.parent):
+                if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                    raise OSError("unsafe journal directory")
+            before = os.lstat(roots)
+            if not stat.S_ISREG(before.st_mode):
+                raise OSError("journal is not a regular file")
+            fd = os.open(roots, flags)
+            try:
+                after = os.lstat(roots)
+                if not stat.S_ISREG(after.st_mode) or not os.path.samestat(before, os.fstat(fd)) or not os.path.samestat(after, os.fstat(fd)):
+                    raise OSError("journal changed during open")
+            except BaseException:
+                os.close(fd)
+                raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("journal is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                yield stream
+        finally:
+            os.close(fd)
+
     def _tail(self, roots: Path) -> tuple[int, str]:
-        if not roots.exists():
-            return 0, GENESIS_HASH
         last = None
-        with roots.open(encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    last = line
+        try:
+            with self._open_roots_read(roots) as fh:
+                for line in fh:
+                    if line.strip():
+                        last = line
+        except FileNotFoundError:
+            return 0, GENESIS_HASH
         if not last:
             return 0, GENESIS_HASH
         rec = json.loads(last)
@@ -259,9 +306,11 @@ class IdentityLayer:
 
     def scope_records(self, scope: str) -> list[dict]:
         roots = self.memory_dir / scope / "roots.jsonl"
-        if not roots.exists():
+        try:
+            with self._open_roots_read(roots) as stream:
+                return [json.loads(line) for line in stream if line.strip()]
+        except FileNotFoundError:
             return []
-        return [json.loads(line) for line in roots.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def verify(self, origin: str | None) -> dict:
         return self.verify_scope(scope_for(origin))
@@ -269,8 +318,11 @@ class IdentityLayer:
     def verify_scope(self, scope: str) -> dict:
         if not (self.memory_dir / scope / "roots.jsonl").exists():
             return {"ok": True, "records": 0, "head": GENESIS_HASH}
-        with self._scope_lock(scope):
-            records = self.scope_records(scope)
+        try:
+            with self._scope_lock(scope):
+                records = self.scope_records(scope)
+        except (OSError, ValueError, RecursionError):
+            return {"ok": False, "records": 0, "broken_at": 1}
         prev, n = GENESIS_HASH, 0
         for rec in records:
             n += 1
@@ -302,7 +354,7 @@ class IdentityLayer:
                     return {**result, "status": "unavailable"}
                 if not roots.exists():
                     return result
-                with self._scope_lock(scope), roots.open("rb") as stream:
+                with self._scope_lock(scope), self._open_roots_read(roots) as stream:
                     raw = stream.read(MAX_JOURNAL_BYTES + 1)
             except FileNotFoundError:
                 return result
