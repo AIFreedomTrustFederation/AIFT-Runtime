@@ -158,24 +158,35 @@ class IdentityLayer:
         return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     @contextmanager
-    def _open_roots_read(self, roots: Path):
-        """Open only a regular journal, without following a final symlink or blocking on a FIFO.
+    def _open_roots(self, roots: Path, *, append=False):
+        """Open a regular journal; read and append use the same descriptor.
 
-        On POSIX, anchor the two directory lookups to directory descriptors. Platforms
-        without dir_fd support use checked paths and compare the opened file identity.
-        The caller retains its existing scope-lock and read-size policy.
+        POSIX directory-relative no-follow opens prevent symlink traversal at
+        the memory and scope directory boundaries. O_NONBLOCK prevents FIFO
+        opens from hanging. The checked fallback rejects nonregular paths.
+        This is not protection from arbitrary same-UID filesystem mutation.
         """
         scope = roots.parent.name
         if roots.parent.parent != self.memory_dir or scope in ("", ".", ".."):
             raise OSError("invalid journal scope")
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        flags = (os.O_RDWR | os.O_APPEND if append else os.O_RDONLY)
+        flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+
+        def open_regular(path, **kwargs):
+            if append:
+                try:
+                    return os.open(path, flags, **kwargs)
+                except FileNotFoundError:
+                    return os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600, **kwargs)
+            return os.open(path, flags, **kwargs)
+
         if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
             dirflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
             memory_fd = os.open(self.memory_dir, dirflags)
             try:
                 scope_fd = os.open(scope, dirflags, dir_fd=memory_fd)
                 try:
-                    fd = os.open(roots.name, flags, dir_fd=scope_fd)
+                    fd = open_regular(roots.name, dir_fd=scope_fd)
                 finally:
                     os.close(scope_fd)
             finally:
@@ -184,38 +195,56 @@ class IdentityLayer:
             for directory in (self.memory_dir, roots.parent):
                 if not stat.S_ISDIR(os.lstat(directory).st_mode):
                     raise OSError("unsafe journal directory")
-            before = os.lstat(roots)
-            if not stat.S_ISREG(before.st_mode):
+            try:
+                before = os.lstat(roots)
+            except FileNotFoundError:
+                if not append:
+                    raise
+                before = None
+            if before is not None and not stat.S_ISREG(before.st_mode):
                 raise OSError("journal is not a regular file")
-            fd = os.open(roots, flags)
+            fd = (os.open(roots, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                  if before is None else os.open(roots, flags))
             try:
                 after = os.lstat(roots)
-                if not stat.S_ISREG(after.st_mode) or not os.path.samestat(before, os.fstat(fd)) or not os.path.samestat(after, os.fstat(fd)):
+                current = os.fstat(fd)
+                if (not stat.S_ISREG(after.st_mode) or not os.path.samestat(after, current)
+                        or (before is not None and not os.path.samestat(before, current))):
                     raise OSError("journal changed during open")
             except BaseException:
                 os.close(fd)
                 raise
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError("journal is not a regular file")
-            with os.fdopen(fd, "rb", closefd=False) as stream:
+            current = os.fstat(fd)
+            if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+                raise OSError("journal is not a singly linked regular file")
+            with os.fdopen(fd, "r+b" if append else "rb", closefd=False) as stream:
                 yield stream
         finally:
             os.close(fd)
 
-    def _tail(self, roots: Path) -> tuple[int, str]:
+    @contextmanager
+    def _open_roots_read(self, roots: Path):
+        with self._open_roots(roots) as stream:
+            yield stream
+
+    def _tail_stream(self, stream) -> tuple[int, str]:
+        stream.seek(0)
         last = None
-        try:
-            with self._open_roots_read(roots) as fh:
-                for line in fh:
-                    if line.strip():
-                        last = line
-        except FileNotFoundError:
-            return 0, GENESIS_HASH
+        for line in stream:
+            if line.strip():
+                last = line
         if not last:
             return 0, GENESIS_HASH
         rec = json.loads(last)
         return rec["seq"], rec["hash"]
+
+    def _tail(self, roots: Path) -> tuple[int, str]:
+        try:
+            with self._open_roots_read(roots) as stream:
+                return self._tail_stream(stream)
+        except FileNotFoundError:
+            return 0, GENESIS_HASH
 
     @contextmanager
     def _scope_lock(self, scope: str):
@@ -230,8 +259,10 @@ class IdentityLayer:
             locks.mkdir(parents=True, exist_ok=True)
             if self.memory_dir.is_symlink() or locks.is_symlink():
                 raise OSError("memory lock directory is a symbolic link")
-            fd = os.open(locks / f"{scope}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fd = os.open(locks / f"{scope}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
             try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("scope lock is not a regular file")
                 if fcntl is not None:
                     fcntl.flock(fd, fcntl.LOCK_EX)
                 else:
@@ -272,17 +303,25 @@ class IdentityLayer:
         """Write one record; the caller holds ``_scope_lock(scope_for(origin))``."""
         d = self._scope_dir(origin)
         roots = d / "roots.jsonl"
-        seq, prev = self._tail(roots)
-        info = self.model_info() or {}
-        rec = {"schema": SCHEMA_ROOT, "seq": seq + 1, "at": int(time.time()), "scope": scope_for(origin),
-               "session": session, "role": role, "content": content,
-               "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
-               "model": {"id": info.get("model_id"), "sha256": info.get("model_sha256"),
-                         "edition": info.get("edition")},
-               "prev": prev}
-        rec["hash"] = self._hash(rec)
-        with roots.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+        with self._open_roots(roots, append=True) as fh:
+            seq, prev = self._tail_stream(fh)
+            info = self.model_info() or {}
+            rec = {"schema": SCHEMA_ROOT, "seq": seq + 1, "at": int(time.time()), "scope": scope_for(origin),
+                   "session": session, "role": role, "content": content,
+                   "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                   "model": {"id": info.get("model_id"), "sha256": info.get("model_sha256"),
+                             "edition": info.get("edition")},
+                   "prev": prev}
+            rec["hash"] = self._hash(rec)
+            # Check the currently named file before writing; a later rename
+            # cannot redirect this already-open descriptor to a replacement.
+            current = os.lstat(roots)
+            opened = os.fstat(fh.fileno())
+            if (not stat.S_ISREG(current.st_mode) or opened.st_nlink != 1
+                    or not os.path.samestat(current, opened)):
+                raise OSError("journal replaced during append")
+            fh.seek(0, os.SEEK_END)
+            fh.write((json.dumps(rec, sort_keys=True) + "\n").encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
         self._update_branches(d, rec["seq"])

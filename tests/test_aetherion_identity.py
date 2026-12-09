@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -186,6 +187,47 @@ class MemoryTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 layer.append(None, "user", "must not write")
             self.assertEqual(target.read_bytes(), original)
+
+    def test_append_refuses_replacement_after_tail_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            old = roots.with_name("original.jsonl")
+            outside = home / "outside.txt"
+            outside.write_bytes(b"must not modify\n")
+            tail = layer._tail_stream
+
+            def replace_after_read(stream):
+                result = tail(stream)
+                roots.rename(old)
+                roots.symlink_to(outside)
+                return result
+
+            with patch.object(layer, "_tail_stream", side_effect=replace_after_read):
+                with self.assertRaises(OSError):
+                    layer.append(None, "user", "must not write")
+            self.assertEqual(outside.read_bytes(), b"must not modify\n")
+            self.assertEqual(len(old.read_bytes().splitlines()), 1)
+
+    @unittest.skipUnless(hasattr(os, "link"), "requires hard-link support")
+    def test_append_refuses_hardlinked_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            outside = home / "outside.txt"
+            try:
+                os.link(roots, outside)
+            except OSError:
+                self.skipTest("filesystem does not support hard links")
+            original = outside.read_bytes()
+            with self.assertRaises(OSError):
+                layer.append(None, "user", "must not write")
+            self.assertEqual(outside.read_bytes(), original)
+            self.assertEqual(layer.recall(None, "fixture")["status"], "unavailable")
 
     def test_recall_limit_and_no_write(self):
         with tempfile.TemporaryDirectory() as directory:
