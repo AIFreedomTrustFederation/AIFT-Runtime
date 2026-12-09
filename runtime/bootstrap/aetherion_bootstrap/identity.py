@@ -34,6 +34,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -336,9 +337,17 @@ class IdentityLayer:
                 data["boundaries"].append({"turns": f, "span": [1, f], "status": "unsummarized"})
         data["boundaries"].sort(key=lambda b: b["turns"])
         data["latest_seq"] = seq
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, path)
+        # Checkpoints are derived from the journal; never write through a predictable temp path.
+        fd, name = tempfile.mkstemp(prefix=".branches-", suffix=".tmp", dir=d)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, indent=2) + "\n")
+            os.replace(name, path)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
 
     def records(self, origin: str | None) -> list[dict]:
         return self.scope_records(scope_for(origin))

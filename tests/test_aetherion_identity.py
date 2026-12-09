@@ -44,6 +44,22 @@ class IdentityTests(unittest.TestCase):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_checkpoint_does_not_follow_predictable_temp_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "first")
+            scope = home / "memory" / "local-owner"
+            target = home / "sentinel"
+            target.write_text("unchanged")
+            try:
+                (scope / "branches.tmp").symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            layer.append(None, "user", "second")
+            self.assertEqual(target.read_text(), "unchanged")
+            self.assertEqual(json.loads((scope / "branches.json").read_text())["latest_seq"], 2)
+
     def test_journal_off_by_default(self):
         layer = identity.IdentityLayer(Path(tempfile.mkdtemp()))
         self.assertIsNone(layer.append(None, "user", "hello"))
