@@ -182,9 +182,14 @@ class PublicEvidence:
             now = self.wall()
             resets = [r["rate_limited_until"] for r in rows
                       if type(r.get("rate_limited_until")) is int and now < r["rate_limited_until"] <= now + MAX_HOLD]
-            if any("rate_limited_until" in r for r in rows):
-                # Back off until GitHub's validated reset, or one cache period if none was usable.
-                self.hold_until = max(resets) if resets else now + self.ttl
+            limited = [r for r in rows if "rate_limited_until" in r]
+            if limited:
+                # Back off until every applicable deadline has passed: each validated reset, plus one
+                # cache period for any repository whose reset was missing or not trusted.
+                deadlines = list(resets)
+                if any(r["rate_limited_until"] not in resets for r in limited):
+                    deadlines.append(now + self.ttl)
+                self.hold_until = max(deadlines)
                 self.snapshot["rate_limited_until"] = int(self.hold_until)
             self.when = self.clock()
             return self.snapshot

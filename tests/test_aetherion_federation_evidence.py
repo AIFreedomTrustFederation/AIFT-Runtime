@@ -217,6 +217,38 @@ class HardeningTest(unittest.TestCase):
         ev = PublicEvidence(limited, ttl=60, clock=lambda: 0.0, wall=lambda: wall)
         self.assertEqual(ev.report()["rate_limited_until"], wall + 60)
 
+    def test_mixed_valid_short_and_untrusted_resets_honour_both_deadlines(self):
+        now = 1_800_000_000
+        calls = []
+
+        def mixed(path):
+            calls.append(path)
+            if f"/{REPOS[0]}/" in path:
+                raise RateLimited(now + 30)  # valid, shorter than one cache period
+            raise RateLimited(None)  # missing or untrusted reset: back off one cache period
+        wall = {"t": now}
+        clock = {"t": 0.0}
+        ev = PublicEvidence(mixed, ttl=60, clock=lambda: clock["t"], wall=lambda: wall["t"])
+        report = ev.report()
+        self.assertEqual(report["rate_limited_until"], now + 60, "fallback is not dropped by a short reset")
+        self.assertEqual(len(calls), len(REPOS))
+        clock["t"], wall["t"] = 120, now + 45  # past the short reset, before the fallback
+        self.assertTrue(ev.report()["cached"])
+        self.assertEqual(len(calls), len(REPOS), "no requests before the later deadline")
+        wall["t"] = now + 61
+        ev.report()
+        self.assertEqual(len(calls), 2 * len(REPOS), "resumes once both deadlines have passed")
+
+    def test_mixed_long_valid_reset_outlasts_the_fallback(self):
+        now = 1_800_000_000
+
+        def mixed(path):
+            if f"/{REPOS[0]}/" in path:
+                raise RateLimited(now + 900)
+            raise RateLimited(None)
+        ev = PublicEvidence(mixed, ttl=60, clock=lambda: 0.0, wall=lambda: now)
+        self.assertEqual(ev.report()["rate_limited_until"], now + 900)
+
 
 class RouteTest(unittest.TestCase):
     """GET /aetherion/v1/federation/status is authenticated, origin-bound and never calls GitHub unasked."""
