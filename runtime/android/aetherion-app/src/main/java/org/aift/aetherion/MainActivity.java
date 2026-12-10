@@ -11,10 +11,16 @@ import android.content.res.ColorStateList;
 import android.view.Gravity;
 import android.view.WindowInsets;
 import android.widget.Switch;
+import android.widget.EditText;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.InputFilter;
+import android.text.TextWatcher;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -27,6 +33,7 @@ import java.nio.charset.StandardCharsets;
 import org.aift.aetherion.core.Catalog;
 import org.aift.aetherion.core.Model;
 import org.aift.aetherion.core.MaintenanceGate;
+import org.aift.aetherion.core.NativeChat;
 import org.aift.aetherion.core.RuntimeState;
 import org.aift.aetherion.core.SpectralPhase;
 
@@ -36,6 +43,9 @@ public final class MainActivity extends Activity {
     private static final int INK = 0xFFF7F6FF, MUTED = 0xFFC1C5D4, SURFACE = 0xFF10131D;
     private TextView state, detail, reply, phaseLabel;
     private SpectralTreeView tree;
+    private EditText composer;
+    private Button sendChat, clearChat;
+    private TextView chatStatus, chatExchange;
     private boolean calm;
     private CheckBox license;
     private Model candidate;
@@ -105,7 +115,87 @@ public final class MainActivity extends Activity {
         runtime.addView(button("Stop / rest", SpectralPhase.REDSHIFT, v -> send(AetherionService.ACTION_STOP)));
 
         LinearLayout intelligence = panel(col, "INTELLIGENCE", SpectralPhase.BLUESHIFT);
-        intelligence.addView(text("Inference runs on this phone. No cloud AI is used.", 14));
+        intelligence.addView(text("Ask your local model. Each message is independent; no saved conversation or remote AI.", 14));
+        chatStatus = text("", 13);
+        chatStatus.setTextColor(MUTED);
+        chatStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        intelligence.addView(chatStatus);
+        chatExchange = text("", 15);
+        chatExchange.setTextIsSelectable(true);
+        intelligence.addView(chatExchange);
+        composer = new EditText(this);
+        composer.setTextColor(INK);
+        composer.setHintTextColor(MUTED);
+        composer.setHint("Enter a message");
+        composer.setTextSize(16);
+        composer.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        composer.setFilters(new InputFilter[]{new InputFilter.LengthFilter(1024)});
+        composer.setMinLines(2);
+        composer.setMaxLines(5);
+        composer.setPadding(dp(12), dp(10), dp(12), dp(10));
+        composer.setBackground(surface(0xFF1C2030, SpectralPhase.BLUESHIFT.pigment, 12));
+        composer.setContentDescription("Local message");
+        // System state saving stays off: the unsent draft lives only in process memory (STATUS),
+        // so it survives rotation and recreation but is never written to a Bundle or to disk.
+        composer.setSaveEnabled(false);
+        String draft = AetherionService.STATUS.chatDraft;
+        if (draft != null) composer.setText(draft);
+        composer.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence t, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable e) {
+                AetherionService.STATUS.chatDraft = e.length() == 0 ? null : e.toString();
+            }
+        });
+        intelligence.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        sendChat = button("Send to local model", SpectralPhase.BLUESHIFT, v -> {
+            AetherionService.Status s = AetherionService.STATUS;
+            String prompt = composer.getText().toString();
+            int size = prompt.getBytes(StandardCharsets.UTF_8).length;
+            int budget = s.chatBudget;
+            if (prompt.trim().isEmpty()) {
+                composer.setError("Enter a message.");
+                return;
+            }
+            if (size > (budget > 0 ? budget : NativeChat.MAX_PROMPT_BYTES)) {
+                composer.setError("Message is too long for the local context ("
+                    + (budget > 0 ? budget : NativeChat.MAX_PROMPT_BYTES) + " UTF-8 bytes).");
+                return;
+            }
+            if (s.chatBusy || s.chatDispatching) return;
+            MaintenanceGate.Lease lease = UpdateApplication.MAINTENANCE.tryWork();
+            if (lease == null) {
+                updatePreparing();
+                return;
+            }
+            try {
+                Intent request = new Intent(this, AetherionService.class).setAction(AetherionService.ACTION_CHAT)
+                    .putExtra(AetherionService.EXTRA_PROMPT, prompt);
+                // Stay disabled until the service accepts or refuses. The composer keeps the text
+                // until acceptance, so a refused or ignored send never loses the message.
+                s.chatDispatchedAt = SystemClock.elapsedRealtime();
+                s.chatDispatching = true;
+                sendChat.setEnabled(false);
+                startForegroundService(request);
+            } catch (RuntimeException e) {
+                s.chatDispatching = false;
+                sendChat.setEnabled(true);
+                Toast.makeText(this, "Could not reach the local runtime service. Your message was kept.", Toast.LENGTH_SHORT).show();
+            } finally { lease.close(); }
+        });
+        intelligence.addView(sendChat);
+        clearChat = button("Clear displayed exchange", SpectralPhase.INDIGO, v -> {
+            AetherionService.Status s = AetherionService.STATUS;
+            if (!s.chatBusy && !s.chatDispatching) {
+                s.chatPrompt = null;
+                s.chatReply = null;
+                s.chatError = null;
+                s.chatDraft = null;
+                composer.setText("");
+                setIfChanged(chatExchange, "");
+            }
+        });
+        intelligence.addView(clearChat);
         intelligence.addView(button("Test local inference", SpectralPhase.BLUESHIFT, v -> send(AetherionService.ACTION_TEST)));
         reply = text("", 15);
         reply.setTextIsSelectable(true);
@@ -155,7 +245,8 @@ license.setTextColor(INK);
         if (Build.VERSION.SDK_INT >= 30) {
             scroll.setOnApplyWindowInsetsListener((v, insets) -> {
                 android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                android.graphics.Insets keyboard = insets.getInsets(WindowInsets.Type.ime());
+                v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
                 return insets;
             });
         } else {
@@ -174,6 +265,7 @@ license.setTextColor(INK);
     @Override
     protected void onResume() {
         super.onResume();
+        AetherionService.primeChatBudget(this); // exact limit for the installed model, no loading
         ui.post(this::refresh);
     }
 
@@ -213,7 +305,25 @@ license.setTextColor(INK);
                 .append(" s left)");
         }
         setIfChanged(detail, b.toString());
-        setIfChanged(reply, s.lastReply == null ? "No local test response yet." : "Last local reply: " + s.lastReply);
+        setIfChanged(reply, s.lastReply == null ? "No local test response yet." : "Last local test reply: " + s.lastReply);
+        if (s.chatDispatching && SystemClock.elapsedRealtime() - s.chatDispatchedAt > 15_000) {
+            s.chatDispatching = false; // the service never answered; keep the draft and allow a retry
+        }
+        // The service consumed the draft it accepted: clear the composer only then.
+        if (s.chatDraft == null && composer.length() > 0) composer.setText("");
+        boolean waiting = s.chatBusy || s.chatDispatching;
+        sendChat.setEnabled(!waiting);
+        clearChat.setEnabled(!waiting);
+        // chatBudget is primed from the verified installed model (primeChatBudget), so zero means
+        // no model is installed rather than "runtime not created yet".
+        setIfChanged(chatStatus, s.chatBusy ? "Local request in progress. Stop is queued until it returns."
+            : s.chatDispatching ? "Sending to the local runtime…"
+            : s.chatBudget > 0 ? "Local prompt limit: " + s.chatBudget + " UTF-8 bytes."
+            : "Set up a model first.");
+        String exchange = s.chatPrompt == null ? "" : "You\n" + s.chatPrompt;
+        if (s.chatReply != null) exchange += "\n\nAetherion\n" + s.chatReply;
+        if (s.chatError != null) exchange += "\n\nLocal request could not complete: " + s.chatError;
+        setIfChanged(chatExchange, exchange);
         ui.postDelayed(this::refresh, 1000);
     }
 
