@@ -330,7 +330,16 @@ class IdentityLayer:
 
     def _update_branches(self, d: Path, seq: int) -> None:
         path = d / "branches.json"
-        data = json.loads(path.read_text()) if path.exists() else {"boundaries": []}
+        # Use the same checked descriptor admission as journal reads. A
+        # checkpoint is derived data, not permission to read arbitrary files.
+        try:
+            with self._open_roots_read(path) as stream:
+                raw = stream.read(MAX_JOURNAL_BYTES + 1)
+                if len(raw) > MAX_JOURNAL_BYTES:
+                    raise OSError("checkpoint exceeds size limit")
+                data = json.loads(raw)
+        except FileNotFoundError:
+            data = {"boundaries": []}
         known = {b["turns"] for b in data["boundaries"]}
         for f in fibonacci_boundaries(seq):
             if f not in known:

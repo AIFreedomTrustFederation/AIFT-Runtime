@@ -60,6 +60,24 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(target.read_text(), "unchanged")
             self.assertEqual(json.loads((scope / "branches.json").read_text())["latest_seq"], 2)
 
+    def test_checkpoint_read_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "first")
+            checkpoint = home / "memory" / "local-owner" / "branches.json"
+            target = home / "sentinel"
+            target.write_text('{"boundaries": []}')
+            checkpoint.unlink()
+            try:
+                checkpoint.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self.assertRaises(OSError):
+                layer._update_branches(checkpoint.parent, 2)
+            self.assertTrue(checkpoint.is_symlink())
+            self.assertEqual(target.read_text(), '{"boundaries": []}')
+
     def test_journal_off_by_default(self):
         layer = identity.IdentityLayer(Path(tempfile.mkdtemp()))
         self.assertIsNone(layer.append(None, "user", "hello"))
