@@ -44,6 +44,20 @@ class IdentityTests(unittest.TestCase):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_lock_does_not_create_directory_through_memory_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            target = home / "outside"
+            target.mkdir()
+            try:
+                (home / "memory").symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self.assertRaises(OSError):
+                layer.append(None, "user", "synthetic")
+            self.assertEqual(list(target.iterdir()), [])
+
     def test_checkpoint_does_not_follow_predictable_temp_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

@@ -257,13 +257,37 @@ class IdentityLayer:
         """
         with self._lock:
             locks = self.memory_dir / LOCKS_DIR
-            locks.mkdir(parents=True, exist_ok=True)
-            if self.memory_dir.is_symlink() or locks.is_symlink():
-                raise OSError("memory lock directory is a symbolic link")
-            fd = os.open(locks / f"{scope}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+            if not scope or scope in (".", "..") or Path(scope).name != scope or "/" in scope or "\\" in scope:
+                raise OSError("invalid lock scope")
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+                dirflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                self.memory_dir.mkdir(mode=0o700, exist_ok=True)
+                memory_fd = os.open(self.memory_dir, dirflags)
+                try:
+                    try:
+                        os.mkdir(LOCKS_DIR, mode=0o700, dir_fd=memory_fd)
+                    except FileExistsError:
+                        pass
+                    locks_fd = os.open(LOCKS_DIR, dirflags, dir_fd=memory_fd)
+                    try:
+                        fd = os.open(f"{scope}.lock", flags, 0o600, dir_fd=locks_fd)
+                    finally:
+                        os.close(locks_fd)
+                finally:
+                    os.close(memory_fd)
+            else:
+                self.memory_dir.mkdir(mode=0o700, exist_ok=True)
+                if not stat.S_ISDIR(os.lstat(self.memory_dir).st_mode):
+                    raise OSError("unsafe memory directory")
+                locks.mkdir(mode=0o700, exist_ok=True)
+                if not stat.S_ISDIR(os.lstat(locks).st_mode):
+                    raise OSError("unsafe memory lock directory")
+                fd = os.open(locks / f"{scope}.lock", flags, 0o600)
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError("scope lock is not a regular file")
+                current = os.fstat(fd)
+                if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+                    raise OSError("scope lock is not a singly linked regular file")
                 if fcntl is not None:
                     fcntl.flock(fd, fcntl.LOCK_EX)
                 else:
