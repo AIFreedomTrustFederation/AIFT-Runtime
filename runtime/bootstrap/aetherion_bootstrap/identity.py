@@ -397,20 +397,40 @@ class IdentityLayer:
         return self.verify_scope(scope_for(origin))
 
     def verify_scope(self, scope: str) -> dict:
-        if not (self.memory_dir / scope / "roots.jsonl").exists():
-            return {"ok": True, "records": 0, "head": GENESIS_HASH}
+        """Verify one journal's record structure, scope and hash chain."""
+        empty = {"ok": True, "records": 0, "head": GENESIS_HASH}
+        broken = {"ok": False, "records": 0, "broken_at": 1}
+        if (not isinstance(scope, str) or not scope or scope.startswith(".")
+                or "/" in scope or "\\" in scope or "\x00" in scope):
+            return broken
+        d = self.memory_dir / scope
+        roots = d / "roots.jsonl"
         try:
-            with self._scope_lock(scope):
-                records = self.scope_records(scope)
-        except (OSError, ValueError, RecursionError):
-            return {"ok": False, "records": 0, "broken_at": 1}
+            # lstat distinguishes a missing journal from a dangling symlink.
+            for directory in (self.memory_dir, d):
+                if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                    return broken
+            if not stat.S_ISREG(os.lstat(roots).st_mode):
+                return broken
+        except FileNotFoundError:
+            return empty
+        except OSError:
+            return broken
         prev, n = GENESIS_HASH, 0
-        for rec in records:
-            n += 1
-            if rec.get("prev") != prev or rec.get("seq") != n or self._hash(rec) != rec.get("hash") \
-                    or hashlib.sha256(str(rec.get("content", "")).encode()).hexdigest() != rec.get("content_sha256"):
-                return {"ok": False, "records": n, "broken_at": n}
-            prev = rec["hash"]
+        try:
+            with self._scope_lock(scope), self._open_roots_read(roots) as stream:
+                for n, line in enumerate(stream, 1):
+                    rec = json.loads(line)
+                    if (not line.endswith(b"\n") or not isinstance(rec, dict)
+                            or rec.get("schema") != SCHEMA_ROOT or rec.get("scope") != scope
+                            or type(rec.get("seq")) is not int or rec["seq"] != n
+                            or rec.get("prev") != prev or not isinstance(rec.get("content"), str)
+                            or self._hash(rec) != rec.get("hash")
+                            or hashlib.sha256(rec["content"].encode()).hexdigest() != rec.get("content_sha256")):
+                        return {"ok": False, "records": n, "broken_at": n}
+                    prev = rec["hash"]
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            return {"ok": False, "records": n, "broken_at": max(n, 1)}
         return {"ok": True, "records": n, "head": prev}
 
     def recall(self, origin: str | None, query: str) -> dict:
