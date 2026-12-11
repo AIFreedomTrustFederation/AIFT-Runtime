@@ -430,6 +430,10 @@ class MemoryTests(unittest.TestCase):
                 "    (home / 'ready').write_text('1')\n"
                 "    time.sleep(0.5)\n"
                 "    layer._append_locked(None, 'user', 'other process', None)\n"
+                "deadline = time.monotonic() + 15\n"
+                "while not (home / 'first-erase-done').exists():\n"
+                "    if time.monotonic() >= deadline: raise TimeoutError('first erase not completed')\n"
+                "    time.sleep(0.01)\n"
                 "for i in range(150):\n"
                 "    layer.append_turn(None, 'q%d' % i, 'a%d' % i)\n"
             )
@@ -441,6 +445,7 @@ class MemoryTests(unittest.TestCase):
             eraser = identity.IdentityLayer(home, journal=False)
             first = eraser.forget_scope("local-owner")
             self.assertEqual(first["deleted_records"], 2, "waited for the other process's record")
+            (home / "first-erase-done").touch()
             for _ in range(20):
                 eraser.forget_scope("local-owner")
                 time.sleep(0.005)
