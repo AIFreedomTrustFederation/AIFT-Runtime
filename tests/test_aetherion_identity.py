@@ -149,6 +149,8 @@ class MemoryTests(unittest.TestCase):
                 self.skipTest("symlinks unavailable")
             self.assertFalse(layer.verify(None)["ok"])
             self.assertTrue(roots.is_symlink())
+            self.assertIn("local-owner", layer.scopes())
+            self.assertFalse(all(layer.verify_scope(sc)["ok"] for sc in layer.scopes()))
 
     def test_memory_survives_model_swap_and_records_provenance(self):
         home = Path(tempfile.mkdtemp())

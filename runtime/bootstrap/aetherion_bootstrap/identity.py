@@ -501,9 +501,25 @@ class IdentityLayer:
             return {**result, "status": "verified", "head": prev, "matches": [x[2] for x in best]}
 
     def scopes(self) -> list[str]:
-        if not self.memory_dir.exists():
+        try:
+            if not stat.S_ISDIR(os.lstat(self.memory_dir).st_mode):
+                raise OSError("unsafe memory directory")
+        except FileNotFoundError:
             return []
-        return sorted(p.name for p in self.memory_dir.iterdir() if (p / "roots.jsonl").exists())
+        scopes = []
+        for p in self.memory_dir.iterdir():
+            if p.name == LOCKS_DIR:
+                continue
+            try:
+                mode = os.lstat(p).st_mode
+                if stat.S_ISLNK(mode):
+                    scopes.append(p.name)
+                elif stat.S_ISDIR(mode):
+                    os.lstat(p / "roots.jsonl")
+                    scopes.append(p.name)
+            except FileNotFoundError:
+                continue
+        return sorted(scopes)
 
     def forget_scope(self, scope: str) -> dict:
         """Delete one trust domain's journal and checkpoints at the owner's explicit request.
