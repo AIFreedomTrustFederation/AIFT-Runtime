@@ -115,6 +115,41 @@ class MemoryTests(unittest.TestCase):
         roots.write_text("\n".join(lines) + "\n")
         self.assertEqual(layer.verify(None)["broken_at"], 5)
 
+    def test_verify_rejects_malformed_and_wrong_scope_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "synthetic")
+            roots = home / "memory/local-owner/roots.jsonl"
+            original = roots.read_bytes()
+            record = json.loads(original)
+            variants = [b"null\n", b"[]\n", original.rstrip(b"\n"), b"\n" + original]
+            for key, value in (("scope", "other-scope"), ("schema", "other-schema"), ("seq", True)):
+                changed = dict(record, **{key: value})
+                changed["hash"] = layer._hash(changed)
+                variants.append((json.dumps(changed) + "\n").encode())
+            for raw in variants:
+                with self.subTest(raw=raw[:60]):
+                    roots.write_bytes(raw)
+                    self.assertFalse(layer.verify(None)["ok"])
+                    self.assertEqual(layer.verify(None)["broken_at"], 1)
+            roots.write_bytes(original)
+            self.assertTrue(layer.verify(None)["ok"])
+
+    def test_verify_refuses_dangling_journal_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "synthetic")
+            roots = home / "memory/local-owner/roots.jsonl"
+            roots.unlink()
+            try:
+                roots.symlink_to(home / "missing")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            self.assertFalse(layer.verify(None)["ok"])
+            self.assertTrue(roots.is_symlink())
+
     def test_memory_survives_model_swap_and_records_provenance(self):
         home = Path(tempfile.mkdtemp())
         layout = install.Layout(home)
