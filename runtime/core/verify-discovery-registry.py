@@ -52,9 +52,28 @@ def read_regular_file(path: Path, limit: int) -> bytes:
         raise RegistryError(f"cannot read {path.name}: {error.strerror or type(error).__name__}") from error
 
 
+MAX_JSON_DEPTH = 128
+
+
+def _json_depth(value):
+    """Return nesting depth without recursive traversal (deep JSON is rejected)."""
+    maximum = 1
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > maximum:
+            maximum = depth
+        if isinstance(node, dict):
+            stack.extend((item, depth + 1) for item in node.values())
+        elif isinstance(node, list):
+            stack.extend((item, depth + 1) for item in node)
+    return maximum
+
+
 def parse_json(raw: bytes, filename: str):
     # Python's default JSON parser silently keeps the last duplicate key.
     # Reject ambiguous objects even when a manifest correctly hashes the bytes.
+    # Also reject deeply nested valid JSON before it can be used as a registry.
     def unique_keys(pairs):
         value = {}
         for key, item in pairs:
@@ -73,12 +92,15 @@ def parse_json(raw: bytes, filename: str):
         return number
 
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys,
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys,
                           parse_constant=reject_constant, parse_float=finite_float)
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         # A bounded file can still exceed the JSON decoder's nesting limit.
         # Keep every rejected snapshot machine-readable rather than traceback.
         raise RegistryError(f"invalid JSON: {filename}") from error
+    if _json_depth(parsed) > MAX_JSON_DEPTH:
+        raise RegistryError(f"invalid JSON: {filename}")
+    return parsed
 
 
 def verify_registry(registry: Path) -> str:
