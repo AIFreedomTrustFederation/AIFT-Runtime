@@ -174,3 +174,13 @@ The [engineering command contract](docs/COMMAND-CONTRACT.md) records prerequisit
 The [Federation Prime Directive](FEDERATION-PRIME-DIRECTIVE.md) prioritizes perpetual continuity, integrity, sovereignty, and recoverability. Current architecture, workflows, capabilities, and deployment descriptions are provisional development-stage decisions, not permanent limitations. Do not claim unverified capabilities are operational.
 
 Prefer direct commits to the configured default branch for reversible, low-risk work when protections permit. Where PRs are required, merge only after exact-head checks, required reviews, mergeability, and recovery gates pass. Eligible low-risk PRs may auto-merge. A default-branch commit is not authorization for production deployment or destructive changes. Use the existing AIFT Federation Automation GitHub App as the preferred shared automation identity.
+
+## Living Genome read-only runtime adapter
+
+`runtime/living_genome.py` provides read-only discovery, retrieval, source
+attribution, and evidence classification for the AIFT-Forge Living Genome
+package. It never executes package code, uses no network, and keeps knowledge
+retrieval distinct from execution authorization. Set
+`AIFT_LIVING_GENOME_MANIFEST` to a package `MANIFEST.json`; `aift_intelligence`
+writes companion `living-genome*.json` artifacts under the intelligence output
+directory. See `tests/test_living_genome_runtime.py`.

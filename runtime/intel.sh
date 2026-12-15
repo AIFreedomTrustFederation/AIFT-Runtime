@@ -78,5 +78,16 @@ JSON
     done < <(repo_paths)
   } > "$report"
 
+  if [ -n "${AIFT_LIVING_GENOME_MANIFEST:-}" ]; then
+    local adapter="${AIFT_HOME:-$(pwd)}/runtime/living_genome.py"
+    if [ -f "$adapter" ]; then
+      mkdir -p "$AIFT_INTEL"
+      python3 "$adapter" discover --manifest "$AIFT_LIVING_GENOME_MANIFEST" > "$AIFT_INTEL/living-genome.json"
+      python3 "$adapter" attribution --manifest "$AIFT_LIVING_GENOME_MANIFEST" > "$AIFT_INTEL/living-genome-attribution.json"
+      python3 "$adapter" classify --manifest "$AIFT_LIVING_GENOME_MANIFEST" > "$AIFT_INTEL/living-genome-classification.json"
+      echo "Living Genome adapter: $AIFT_INTEL/living-genome.json"
+    fi
+  fi
+
   echo "Intelligence written."
 }
