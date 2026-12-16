@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 ROOT="$HOME/AIFT"
 REGISTRY="$ROOT/registry"
@@ -47,7 +47,7 @@ fi
 ########################################
 
 cat > "$CORE/aetherion-agent-router.sh" <<'SCRIPT'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 
 ROOT="$HOME/AIFT"
@@ -206,7 +206,7 @@ chmod +x "$CORE/aetherion-agent-router.sh"
 ########################################
 
 cat > "$CORE/aeroute" <<'CMD'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 $HOME/AIFT/runtime/core/aetherion-agent-router.sh "$@"
 CMD

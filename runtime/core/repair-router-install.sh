@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 ROOT="$HOME/AIFT"
 CORE="$ROOT/runtime/core"
@@ -11,7 +11,7 @@ echo "========================================"
 # Replace aeroute alias
 
 cat > "$CORE/aeroute" <<'CMD'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 exec $HOME/AIFT/runtime/core/aetherion-agent-router.sh "$@"
 

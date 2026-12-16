@@ -11,9 +11,10 @@
   "commands": {
     "health": "./health.sh",
     "bootstrap": "./bootstrap.sh",
-    "verify": "bash -c 'source ./runtime/verify.sh && aift_verify'",
-    "doctor": "bash -c 'source \"$HOME/AIFT/runtime/common.sh\" && source ./runtime/doctor.sh && aift_doctor'",
-    "status": "bash -c 'source \"$HOME/AIFT/runtime/common.sh\" && source ./runtime/status.sh && aift_status'"
+    "verify": "bash qa-local.sh",
+    "doctor": "bash -c 'source ./runtime/doctor.sh && aift_doctor'",
+    "status": "bash -c 'source ./runtime/status.sh && aift_status'",
+    "workspace-verify": "bash -c 'source ./runtime/verify.sh && aift_verify'"
   },
   "standards": {
     "localFirst": true,
@@ -21,5 +22,87 @@
     "sovereignByDefault": true,
     "aiBehindProviderInterfaces": true,
     "verifyBeforeMutation": true
+  },
+  "module": {
+    "id": "federation:module:aift.runtime",
+    "kind": "runtime",
+    "revision": {
+      "binding": "exact-git-head",
+      "recordedBy": "AIFT-OS registry observed_head; acceptance receipts name the exact head they tested"
+    },
+    "provides": [
+      "federation:capability:aift.runtime.repo.manifest",
+      "federation:capability:aift.runtime.workspace.verify",
+      "federation:capability:aift.runtime.living-genome.adapter"
+    ],
+    "requires": [
+      "federation:capability:aift.os.registry.index"
+    ],
+    "dependencies": {
+      "native": [
+        "federation:module:aift.os"
+      ],
+      "external": [
+        {
+          "name": "GitHub Actions",
+          "kind": "ci",
+          "purpose": "hosted verification; the same gates run locally",
+          "required": false
+        }
+      ]
+    },
+    "lifecycle": {
+      "install": "./bootstrap.sh",
+      "health": "./health.sh",
+      "verify": "bash qa-local.sh"
+    },
+    "resources": {
+      "runtimes": [
+        {
+          "name": "bash",
+          "version": ">=4"
+        },
+        {
+          "name": "python3",
+          "version": ">=3.11"
+        },
+        {
+          "name": "git"
+        }
+      ],
+      "network": "none",
+      "secrets": [
+        "AETHERION_ANDROID_KEYSTORE_B64",
+        "AETHERION_ANDROID_KEYSTORE_PASSWORD",
+        "AETHERION_ANDROID_KEY_ALIAS",
+        "AETHERION_ANDROID_KEY_PASSWORD"
+      ],
+      "permissions": []
+    },
+    "offline": {
+      "operable": "full",
+      "detail": "Runs against the local $AIFT_WORKSPACE (default $HOME/AIFT, Termux included); Android signing secrets are CI release-only."
+    },
+    "recovery": {
+      "source": "Re-clone the default branch from GitHub or any federation git mirror; all source is in git.",
+      "verifyAfterRestore": "lifecycle.verify"
+    },
+    "acceptance": {
+      "gates": [
+        {
+          "id": "verify",
+          "command": "lifecycle.verify",
+          "kind": "executable"
+        }
+      ],
+      "ledger": "AIFT-OS:registry/acceptance-baseline.json",
+      "classification": [
+        "verified",
+        "partial",
+        "failed",
+        "unverified"
+      ]
+    },
+    "visibility": "public"
   }
 }
