@@ -11,10 +11,10 @@
   "commands": {
     "health": "./health.sh",
     "bootstrap": "./bootstrap.sh",
-    "verify": "bash qa-local.sh",
-    "doctor": "bash -c 'source ./runtime/doctor.sh && aift_doctor'",
-    "status": "bash -c 'source ./runtime/status.sh && aift_status'",
-    "workspace-verify": "bash -c 'source ./runtime/verify.sh && aift_verify'"
+    "verify": "bash -c 'source ./runtime/verify.sh && aift_verify'",
+    "doctor": "bash -c 'source \"$HOME/AIFT/runtime/common.sh\" && source ./runtime/doctor.sh && aift_doctor'",
+    "status": "bash -c 'source \"$HOME/AIFT/runtime/common.sh\" && source ./runtime/status.sh && aift_status'",
+    "test": "bash qa-local.sh"
   },
   "standards": {
     "localFirst": true,
@@ -52,9 +52,10 @@
       ]
     },
     "lifecycle": {
-      "install": "./bootstrap.sh",
       "health": "./health.sh",
-      "verify": "bash qa-local.sh"
+      "provision": "./bootstrap.sh",
+      "test": "bash qa-local.sh",
+      "verify": "bash -c 'source ./runtime/verify.sh && aift_verify'"
     },
     "resources": {
       "runtimes": [
@@ -81,7 +82,7 @@
     },
     "offline": {
       "operable": "full",
-      "detail": "Runs against the local $AIFT_WORKSPACE (default $HOME/AIFT, Termux included); Android signing secrets are CI release-only."
+      "detail": "Runs against the local $AIFT_WORKSPACE (default $HOME/AIFT, Termux included). lifecycle.verify checks the whole workspace and needs at least one repository there; lifecycle.test is this repository's own gate. lifecycle.provision installs the Aetherion runtime and model and is a device action, not a dependency install. Android signing secrets are CI release-only."
     },
     "recovery": {
       "source": "Re-clone the default branch from GitHub or any federation git mirror; all source is in git.",
@@ -90,8 +91,8 @@
     "acceptance": {
       "gates": [
         {
-          "id": "verify",
-          "command": "lifecycle.verify",
+          "id": "test",
+          "command": "lifecycle.test",
           "kind": "executable"
         }
       ],
