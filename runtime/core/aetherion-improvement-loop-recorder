@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 REGISTRY="$HOME/AIFT/registry"
 OUTPUT="$REGISTRY/improvement-history.jsonl"

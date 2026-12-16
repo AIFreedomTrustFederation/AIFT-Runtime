@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-source "$HOME/AIFT/runtime/common.sh"
-source "$HOME/AIFT/runtime/repo.sh"
+# Prefer the installed workspace runtime; fall back to this checkout.
+if [ -z "${AIFT_RUNTIME_DIR:-}" ]; then
+  if [ -d "$HOME/AIFT/runtime" ]; then AIFT_RUNTIME_DIR="$HOME/AIFT/runtime"
+  else AIFT_RUNTIME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; fi
+fi
+source "$AIFT_RUNTIME_DIR/common.sh"
+source "$AIFT_RUNTIME_DIR/repo.sh"
 
 aift_registry() {
   local out="$AIFT_REGISTRY/federation-index.json"

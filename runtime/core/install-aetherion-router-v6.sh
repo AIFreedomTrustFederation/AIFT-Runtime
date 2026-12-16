@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 ROOT="$HOME/AIFT"
 REG="$ROOT/registry"
@@ -13,7 +13,7 @@ echo "========================================"
 
 
 cat > "$ROUTER" <<'ROUTER'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 ROOT="$HOME/AIFT"
 REG="$ROOT/registry"

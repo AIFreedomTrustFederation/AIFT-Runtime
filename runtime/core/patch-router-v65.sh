@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 ROUTER="$HOME/AIFT/runtime/core/aetherion-agent-router.sh"
 

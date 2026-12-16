@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 set -e
 
@@ -31,7 +31,7 @@ fi
 
 # Write optimized start script
 cat > "$START" <<'SCRIPT'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 set -e
 
@@ -73,7 +73,7 @@ chmod +x "$START"
 
 # Create stop script
 cat > "$AI_HOME/stop.sh" <<'STOP'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 pkill llama-server 2>/dev/null || true
 echo "Aetherion stopped."
