@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -40,6 +44,54 @@ class IdentityTests(unittest.TestCase):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_lock_does_not_create_directory_through_memory_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            target = home / "outside"
+            target.mkdir()
+            try:
+                (home / "memory").symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self.assertRaises(OSError):
+                layer.append(None, "user", "synthetic")
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_checkpoint_does_not_follow_predictable_temp_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "first")
+            scope = home / "memory" / "local-owner"
+            target = home / "sentinel"
+            target.write_text("unchanged")
+            try:
+                (scope / "branches.tmp").symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            layer.append(None, "user", "second")
+            self.assertEqual(target.read_text(), "unchanged")
+            self.assertEqual(json.loads((scope / "branches.json").read_text())["latest_seq"], 2)
+
+    def test_checkpoint_read_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "first")
+            checkpoint = home / "memory" / "local-owner" / "branches.json"
+            target = home / "sentinel"
+            target.write_text('{"boundaries": []}')
+            checkpoint.unlink()
+            try:
+                checkpoint.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self.assertRaises(OSError):
+                layer._update_branches(checkpoint.parent, 2)
+            self.assertTrue(checkpoint.is_symlink())
+            self.assertEqual(target.read_text(), '{"boundaries": []}')
+
     def test_journal_off_by_default(self):
         layer = identity.IdentityLayer(Path(tempfile.mkdtemp()))
         self.assertIsNone(layer.append(None, "user", "hello"))
@@ -62,6 +114,43 @@ class MemoryTests(unittest.TestCase):
         lines[4] = json.dumps(rec, sort_keys=True)
         roots.write_text("\n".join(lines) + "\n")
         self.assertEqual(layer.verify(None)["broken_at"], 5)
+
+    def test_verify_rejects_malformed_and_wrong_scope_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "synthetic")
+            roots = home / "memory/local-owner/roots.jsonl"
+            original = roots.read_bytes()
+            record = json.loads(original)
+            variants = [b"null\n", b"[]\n", original.rstrip(b"\n"), b"\n" + original]
+            for key, value in (("scope", "other-scope"), ("schema", "other-schema"), ("seq", True)):
+                changed = dict(record, **{key: value})
+                changed["hash"] = layer._hash(changed)
+                variants.append((json.dumps(changed) + "\n").encode())
+            for raw in variants:
+                with self.subTest(raw=raw[:60]):
+                    roots.write_bytes(raw)
+                    self.assertFalse(layer.verify(None)["ok"])
+                    self.assertEqual(layer.verify(None)["broken_at"], 1)
+            roots.write_bytes(original)
+            self.assertTrue(layer.verify(None)["ok"])
+
+    def test_verify_refuses_dangling_journal_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "synthetic")
+            roots = home / "memory/local-owner/roots.jsonl"
+            roots.unlink()
+            try:
+                roots.symlink_to(home / "missing")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            self.assertFalse(layer.verify(None)["ok"])
+            self.assertTrue(roots.is_symlink())
+            self.assertIn("local-owner", layer.scopes())
+            self.assertFalse(all(layer.verify_scope(sc)["ok"] for sc in layer.scopes()))
 
     def test_memory_survives_model_swap_and_records_provenance(self):
         home = Path(tempfile.mkdtemp())
@@ -104,6 +193,140 @@ class MemoryTests(unittest.TestCase):
             identity.budget(100)
         self.assertEqual(identity.fibonacci_boundaries(21), [1, 2, 3, 5, 8, 13, 21])
 
+    def test_recall_scoped_and_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            layer = identity.IdentityLayer(Path(directory), journal=True)
+            layer.append(None, "user", "The garden is east.")
+            layer.append(None, "assistant", "The garden is west.")
+            layer.append("https://aifreedomtrust.com", "user", "The garden is north.")
+            result = layer.recall(None, "garden")
+            self.assertEqual(result["status"], "verified")
+            self.assertEqual([m["excerpt"] for m in result["matches"]], ["The garden is east."])
+            self.assertEqual(layer.recall("https://aifreedomtrust.com", "garden")["matches"][0]["excerpt"], "The garden is north.")
+            self.assertEqual(layer.recall("https://other.example", "garden")["status"], "empty")
+            roots = Path(directory) / "memory/local-owner/roots.jsonl"
+            roots.write_text(roots.read_text().replace("east", "south"))
+            self.assertEqual(layer.recall(None, "garden")["status"], "integrity_failed")
+            self.assertEqual(layer.recall(None, "garden")["matches"], [])
+
+    def test_recall_survives_case_folding_that_moves_word_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            layer = identity.IdentityLayer(Path(directory), journal=True)
+            layer.append(None, "user", "Ziyaret İstanbul next spring.")
+            result = layer.recall(None, "i̇stanbul")  # scores via case folding, which splits "İ"
+            self.assertEqual(result["status"], "verified")
+            self.assertEqual(len(result["matches"]), 1)
+            self.assertIn("stanbul", result["matches"][0]["excerpt"])
+
+    def test_deeply_nested_tampered_line_is_an_integrity_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            layer = identity.IdentityLayer(Path(directory), journal=True)
+            layer.append(None, "user", "The garden is east.")
+            roots = Path(directory) / "memory/local-owner/roots.jsonl"
+            roots.write_text("[" * 200000 + "]" * 200000 + "\n")
+            self.assertEqual(layer.recall(None, "garden")["status"], "integrity_failed")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFO support")
+    def test_recall_verify_and_tail_refuse_fifo_without_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            roots.unlink()
+            os.mkfifo(roots)
+            code = (
+                "import sys, json\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from aetherion_bootstrap import identity\n"
+                "layer = identity.IdentityLayer(Path(sys.argv[2]), journal=True)\n"
+                "print(json.dumps(layer.recall(None, 'fixture')))\n"
+                "print(json.dumps(layer.verify(None)))\n"
+                "try:\n"
+                "    layer.append(None, 'user', 'fixture')\n"
+                "except OSError:\n"
+                "    print('append refused')\n"
+            )
+            result = subprocess.run([sys.executable, "-I", "-c", code,
+                                     str(ROOT / "runtime" / "bootstrap"), str(home)],
+                                    capture_output=True, text=True, timeout=10, check=True)
+            lines = result.stdout.splitlines()
+            self.assertEqual(json.loads(lines[0])["status"], "unavailable")
+            self.assertFalse(json.loads(lines[1])["ok"])
+            self.assertEqual(lines[2], "append refused")
+
+    def test_recall_verify_and_tail_refuse_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            target = home / "outside.txt"
+            target.write_bytes(roots.read_bytes())
+            original = target.read_bytes()
+            roots.unlink()
+            roots.symlink_to(target)
+            self.assertEqual(layer.recall(None, "fixture")["status"], "unavailable")
+            self.assertFalse(layer.verify(None)["ok"])
+            with self.assertRaises(OSError):
+                layer.append(None, "user", "must not write")
+            self.assertEqual(target.read_bytes(), original)
+
+    def test_append_refuses_replacement_after_tail_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            old = roots.with_name("original.jsonl")
+            outside = home / "outside.txt"
+            outside.write_bytes(b"must not modify\n")
+            tail = layer._tail_stream
+
+            def replace_after_read(stream):
+                result = tail(stream)
+                roots.rename(old)
+                roots.symlink_to(outside)
+                return result
+
+            with patch.object(layer, "_tail_stream", side_effect=replace_after_read):
+                with self.assertRaises(OSError):
+                    layer.append(None, "user", "must not write")
+            self.assertEqual(outside.read_bytes(), b"must not modify\n")
+            self.assertEqual(len(old.read_bytes().splitlines()), 1)
+
+    @unittest.skipUnless(hasattr(os, "link"), "requires hard-link support")
+    def test_append_refuses_hardlinked_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "fixture")
+            roots = home / "memory/local-owner/roots.jsonl"
+            outside = home / "outside.txt"
+            try:
+                os.link(roots, outside)
+            except OSError:
+                self.skipTest("filesystem does not support hard links")
+            original = outside.read_bytes()
+            with self.assertRaises(OSError):
+                layer.append(None, "user", "must not write")
+            self.assertEqual(outside.read_bytes(), original)
+            self.assertEqual(layer.recall(None, "fixture")["status"], "unavailable")
+
+    def test_recall_limit_and_no_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home)
+            self.assertEqual(layer.recall(None, "garden")["status"], "empty")
+            self.assertFalse((home / "memory").exists())
+            roots = home / "memory/local-owner/roots.jsonl"
+            roots.parent.mkdir(parents=True)
+            roots.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+            self.assertEqual(layer.recall(None, "garden")["status"], "journal_limit")
+            with self.assertRaises(ValueError):
+                layer.recall(None, " ")
+
     def test_cli_memory_verify(self):
         home = Path(tempfile.mkdtemp())
         layer = identity.IdentityLayer(home, journal=True)
@@ -112,6 +335,175 @@ class MemoryTests(unittest.TestCase):
         roots = home / "memory" / "local-owner" / "roots.jsonl"
         roots.write_text(roots.read_text().replace('"x"', '"y"'))
         self.assertEqual(cli.main(["--home", str(home), "memory", "verify"]), 8)
+
+    def test_journal_continues_verified_across_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            first = identity.IdentityLayer(home, journal=True)
+            first.append_turn(None, "My dog is called Orion.", "Noted.")
+            head = first.verify(None)["head"]
+            again = identity.IdentityLayer(home, journal=True)  # a new process after restart
+            self.assertEqual(again.verify(None), {"ok": True, "records": 2, "head": head})
+            again.append(None, "user", "Orion likes the river.")
+            self.assertEqual(again.verify(None)["records"], 3)
+            self.assertEqual(again.records(None)[2]["prev"], head)
+            self.assertEqual(len(again.recall(None, "orion")["matches"]), 2)
+
+    def test_withdrawn_consent_writes_nothing_and_keeps_existing_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            identity.IdentityLayer(home, journal=True).append(None, "user", "Keep this.")
+            withdrawn = identity.IdentityLayer(home, journal=False)
+            self.assertIsNone(withdrawn.append(None, "user", "Do not keep this."))
+            withdrawn.append_turn("https://aifreedomtrust.com", "nor this", "nor this reply")
+            self.assertEqual(withdrawn.scopes(), ["local-owner"])
+            self.assertEqual([r["content"] for r in withdrawn.records(None)], ["Keep this."])
+
+    def test_forget_deletes_only_the_named_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append_turn(None, "local fact", "ok")
+            site = "https://aifreedomtrust.com"
+            layer.append(site, "user", "site fact")
+            site_scope = identity.scope_for(site)
+            self.assertEqual(layer.forget_scope("local-owner"), {"scope": "local-owner", "status": "deleted", "deleted_records": 2})
+            self.assertFalse((home / "memory" / "local-owner").exists())
+            self.assertEqual(layer.recall(None, "fact")["status"], "empty")
+            self.assertEqual(layer.scopes(), [site_scope])
+            self.assertTrue(layer.verify_scope(site_scope)["ok"])
+            self.assertEqual(layer.forget_scope("local-owner")["status"], "absent")
+            for bad in ("", "..", "../identity", "a/b", "a\\b"):
+                with self.assertRaises(ValueError):
+                    layer.forget_scope(bad)
+            self.assertTrue((home / "identity" / "identity.json").exists())
+            # A new journal after deletion starts a fresh, valid chain.
+            layer.append(None, "user", "new start")
+            self.assertEqual(layer.verify(None), {"ok": True, "records": 1, "head": layer.records(None)[0]["hash"]})
+
+    def test_forget_refuses_symlinks_and_special_files_without_reading_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "x")
+            roots = home / "memory" / "local-owner" / "roots.jsonl"
+            secret = home / "outside.txt"
+            secret.write_text("not memory\n" * 3)
+            roots.unlink()
+            roots.symlink_to(secret)
+            with self.assertRaises(ValueError):
+                layer.forget_scope("local-owner")
+            self.assertTrue(roots.is_symlink() and secret.read_text() == "not memory\n" * 3)
+            roots.unlink()
+            os.mkfifo(roots)  # would block a plain read() forever
+            with self.assertRaises(ValueError):
+                layer.forget_scope("local-owner")
+            roots.unlink()
+            other = home / "elsewhere"
+            other.mkdir()
+            (other / "roots.jsonl").write_text("{}\n")
+            linked = home / "memory" / "linked-scope"
+            linked.symlink_to(other, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                layer.forget_scope("linked-scope")
+            self.assertTrue((other / "roots.jsonl").exists())
+            for bad in (".locks", ".hidden", "a\x00b"):
+                with self.assertRaises(ValueError):
+                    layer.forget_scope(bad)
+
+    def test_forget_oversized_journal_deletes_without_counting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            layer = identity.IdentityLayer(home, journal=True)
+            layer.append(None, "user", "x")
+            roots = home / "memory" / "local-owner" / "roots.jsonl"
+            with roots.open("ab") as fh:
+                fh.write(b"y\n" * (identity.MAX_JOURNAL_BYTES // 2 + 1))
+            self.assertEqual(layer.forget_scope("local-owner"),
+                             {"scope": "local-owner", "status": "deleted", "deleted_records": None})
+            self.assertFalse(roots.exists())
+
+    def test_forget_waits_for_another_instance_holding_the_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            writer = identity.IdentityLayer(home, journal=True)
+            eraser = identity.IdentityLayer(home, journal=True)  # separate lock objects, like the CLI
+            writer.append(None, "user", "first")
+            held, done, result = threading.Event(), threading.Event(), {}
+
+            def hold_and_write():
+                with writer._scope_lock("local-owner"):
+                    held.set()
+                    time.sleep(0.4)
+                    writer._append_locked(None, "user", "written while erase waits", None)
+
+            def erase():
+                held.wait(5)
+                result["r"] = eraser.forget_scope("local-owner")
+                done.set()
+
+            threads = [threading.Thread(target=hold_and_write), threading.Thread(target=erase)]
+            for t in threads:
+                t.start()
+            self.assertFalse(done.wait(0.2), "erase must wait for the in-flight write")
+            for t in threads:
+                t.join(10)
+            self.assertEqual(result["r"]["deleted_records"], 2, "the waited-for record is erased too")
+            self.assertEqual(writer.scopes(), [])
+
+    def test_forget_and_append_across_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            identity.IdentityLayer(home, journal=True).append(None, "user", "before")
+            ready = home / "ready"
+            code = (
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from aetherion_bootstrap import identity\n"
+                "home = Path(sys.argv[2])\n"
+                "layer = identity.IdentityLayer(home, journal=True)\n"
+                "with layer._scope_lock('local-owner'):\n"
+                "    (home / 'ready').write_text('1')\n"
+                "    time.sleep(0.5)\n"
+                "    layer._append_locked(None, 'user', 'other process', None)\n"
+                "deadline = time.monotonic() + 15\n"
+                "while not (home / 'first-erase-done').exists():\n"
+                "    if time.monotonic() >= deadline: raise TimeoutError('first erase not completed')\n"
+                "    time.sleep(0.01)\n"
+                "for i in range(150):\n"
+                "    layer.append_turn(None, 'q%d' % i, 'a%d' % i)\n"
+            )
+            proc = subprocess.Popen([sys.executable, "-I", "-c", code, str(ROOT / "runtime" / "bootstrap"), str(home)],
+                                    stderr=subprocess.PIPE)
+            deadline = time.time() + 10
+            while not ready.exists() and time.time() < deadline:
+                time.sleep(0.01)
+            eraser = identity.IdentityLayer(home, journal=False)
+            first = eraser.forget_scope("local-owner")
+            self.assertEqual(first["deleted_records"], 2, "waited for the other process's record")
+            (home / "first-erase-done").touch()
+            for _ in range(20):
+                eraser.forget_scope("local-owner")
+                time.sleep(0.005)
+            _, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err.decode())
+            result = eraser.verify(None)
+            self.assertTrue(result["ok"], result)
+            records = eraser.records(None)
+            # Whatever survived is a complete, gap-free chain of whole question/answer turns.
+            self.assertEqual([r["seq"] for r in records], list(range(1, len(records) + 1)))
+            self.assertEqual([r["role"] for r in records], ["user", "assistant"] * (len(records) // 2))
+
+    def test_cli_memory_forget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            identity.IdentityLayer(home, journal=True).append(None, "user", "x")
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget", "local-owner"]), 0)
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget", "local-owner"]), 8)
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget"]), 2)
+            self.assertEqual(cli.main(["--home", str(home), "memory", "forget", "../identity"]), 2)
+            self.assertTrue((home / "identity" / "identity.json").exists())
 
 
 class GatewayIntegrationTests(unittest.TestCase):
