@@ -34,6 +34,8 @@ public final class CoreTests {
         run("application id rules", CoreTests::appId);
         run("runtime state transitions", CoreTests::states);
         run("spectral palette, lifecycle truth and readable ink", CoreTests::spectral);
+        run("native chat request bounds and JSON fidelity", CoreTests::nativeChat);
+        run("prompt limit is known from the installed model before the runtime exists", () -> configuredPromptBudget(catalogJson));
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
         run("deferred startup schedule matches resources.readiness_delays", CoreTests::readiness);
@@ -76,6 +78,23 @@ public final class CoreTests {
             return;
         }
         throw new AssertionError("expected rejection: " + what);
+    }
+
+    static void nativeChat() {
+        eq(256, NativeChat.promptBudget(512), "512 context budget");
+        eq(1024, NativeChat.promptBudget(4096), "absolute prompt cap");
+        String prompt = "hello \"world\"\n\\ é";
+        Map<String, Object> req = Json.object(Json.parse(NativeChat.request(prompt, 512)));
+        eq("aetherion", req.get("model"), "local alias");
+        eq(false, req.get("stream"), "bounded non-stream response");
+        eq(128L, req.get("max_tokens"), "output budget");
+        List<Object> messages = Json.array(req.get("messages"));
+        eq(1, messages.size(), "only current user turn");
+        eq("user", Json.object(messages.get(0)).get("role"), "role");
+        eq(prompt, Json.object(messages.get(0)).get("content"), "escaped content");
+        rejects(() -> NativeChat.request(" ", 512), "empty");
+        rejects(() -> NativeChat.request("é".repeat(129), 512), "UTF-8 bound");
+        rejects(() -> NativeChat.request("hello", 16), "context too small");
     }
 
     static void spectral() {
@@ -125,6 +144,17 @@ public final class CoreTests {
         rejects(() -> Json.parse("{} x"), "trailing data");
         rejects(() -> Json.parse("[01]"), "leading zero");
         rejects(() -> Json.parse("{\"a\":\"\u0001\"}"), "control char");
+    }
+
+    static void configuredPromptBudget(String text) {
+        Catalog c = Catalog.parse(text);
+        for (Model m : c.models) {
+            for (long available : new long[]{0, 1024, 2048, 8192, 65536}) {
+                Admission.Launch l = Admission.launch(m, new Admission.Device(true, "arm64", 8192, available, 20000));
+                eq(l.context, Admission.androidContext(m), m.id + " context does not depend on memory (" + available + ")");
+            }
+            check(NativeChat.promptBudget(Admission.androidContext(m)) > 0, m.id + " has a usable prompt limit");
+        }
     }
 
     static void catalog(String text) {
@@ -277,6 +307,17 @@ public final class CoreTests {
             eq(RuntimeState.READY, s.state(), "ready");
             Supervisor.SelfTest t = s.selfTest(10_000);
             check(t.passed && t.tokensPerSecond != null && t.tokensPerSecond == 25.0, "self-test " + t.error);
+            SupervisedRuntime chat = new SupervisedRuntime(s, () -> null, "community", 20_000);
+            eq(null, chat.acquire(), "native chat acquires admitted runtime");
+            try {
+                Supervisor.SelfTest answer = s.chat("Hello from the native chat");
+                check(answer.passed && answer.text.contains("Fake reply"), "fixture response: " + answer.error);
+                check(!s.chat("é".repeat(129)).passed, "oversized request refused");
+                check(!chat.maybeUnload(0, System.currentTimeMillis()), "active chat blocks idle unload");
+            } finally {
+                chat.release();
+            }
+            eq(0, chat.inflight(), "native request released");
             String key = new String(Files.readAllBytes(new File(dir, "run/key").toPath()), StandardCharsets.UTF_8);
             check(key.matches("[0-9a-f]{64}"), "random key");
             check(Loopback.call(port, "GET", "/v1/models", null, null, 3000).status == 401, "runtime requires the key");

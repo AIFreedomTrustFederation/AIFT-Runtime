@@ -26,6 +26,7 @@ import org.aift.aetherion.core.Catalog;
 import org.aift.aetherion.core.Gateway;
 import org.aift.aetherion.core.Loopback;
 import org.aift.aetherion.core.Model;
+import org.aift.aetherion.core.NativeChat;
 import org.aift.aetherion.core.MaintenanceGate;
 import org.aift.aetherion.core.Provisioner;
 import org.aift.aetherion.core.Readiness;
@@ -42,6 +43,8 @@ public final class AetherionService extends Service {
     static final String ACTION_SETUP = "org.aift.aetherion.SETUP";
     static final String ACTION_START = "org.aift.aetherion.START";
     static final String ACTION_TEST = "org.aift.aetherion.TEST";
+    static final String ACTION_CHAT = "org.aift.aetherion.CHAT";
+    static final String EXTRA_PROMPT = "local_prompt";
     static final String ACTION_STOP = "org.aift.aetherion.STOP";
     static final String ACTION_DELETE = "org.aift.aetherion.DELETE";
     static final int RUNTIME_PORT = 18080; // same reserved upstream port as the bootstrap engine
@@ -64,10 +67,41 @@ public final class AetherionService extends Service {
         volatile String admission = "";
         volatile String gateway = "off";
         volatile String pairingCode, pairingOrigin;
+        volatile String chatPrompt, chatReply, chatError;
+        /** Unsent composer text, kept in memory only so it survives activity recreation; never stored. */
+        volatile String chatDraft;
+        volatile boolean chatBusy;
+        /** Send was dispatched and the service has not yet accepted or refused it. */
+        volatile boolean chatDispatching;
+        volatile long chatDispatchedAt;
+        volatile int chatBudget;
         volatile long pairingExpires;
     }
 
     static final Status STATUS = new Status();
+
+    /** The verified installed model, or null. Usable from the activity without starting the service. */
+    static Model installedModel(Context c) {
+        SharedPreferences p = c.getSharedPreferences("aetherion", Context.MODE_PRIVATE);
+        String id = p.getString("installed_model", null);
+        if (id == null) return null;
+        try (InputStream in = c.getAssets().open("aetherion-models.v1.json")) {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+            Model m = Catalog.parse(b.toString(StandardCharsets.UTF_8.name())).byId(id);
+            return m != null && m.sha256.equals(p.getString("installed_sha256", "")) ? m : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The exact prompt limit the installed model will run with, known without building or loading it. */
+    static void primeChatBudget(Context c) {
+        Model m = installedModel(c);
+        STATUS.chatBudget = m == null ? 0 : NativeChat.promptBudget(Admission.androidContext(m));
+    }
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile SupervisedRuntime runtime;
     private volatile Gateway gateway;
@@ -90,17 +124,39 @@ public final class AetherionService extends Service {
         if (serviceWork == null) {
             serviceWork = UpdateApplication.MAINTENANCE.tryRuntime();
             if (serviceWork == null) {
+                if (intent != null && ACTION_CHAT.equals(intent.getAction())) {
+                    // Refused: the unsent draft stays in the composer for a retry.
+                    STATUS.chatDispatching = false;
+                    if (!STATUS.chatBusy) {
+                        STATUS.chatPrompt = intent.getStringExtra(EXTRA_PROMPT);
+                        STATUS.chatReply = null;
+                        STATUS.chatError = "Aetherion is preparing an update. Try again shortly.";
+                    }
+                }
                 stopSelf(startId);
                 return START_NOT_STICKY;
             }
             worker.scheduleWithFixedDelay(this::tick, 30, 30, TimeUnit.SECONDS);
             if (installed() != null && STATUS.state == RuntimeState.UNINITIALIZED)
                 set(RuntimeState.IDLE, "ready to start");
+            primeChatBudget(this);
         }
         String action = intent == null ? null : intent.getAction();
         if (ACTION_SETUP.equals(action)) worker.execute(this::setup);
         else if (ACTION_START.equals(action)) worker.execute(this::startRuntime);
         else if (ACTION_TEST.equals(action)) worker.execute(this::test);
+        else if (ACTION_CHAT.equals(action) && !STATUS.chatBusy) {
+            String prompt = intent.getStringExtra(EXTRA_PROMPT);
+            STATUS.chatBusy = true;
+            STATUS.chatDispatching = false;
+            // Accepted: the draft that was sent is consumed (a newer edit is left alone).
+            if (prompt != null && prompt.equals(STATUS.chatDraft)) STATUS.chatDraft = null;
+            STATUS.chatPrompt = prompt;
+            STATUS.chatReply = null;
+            STATUS.chatError = null;
+            worker.execute(() -> chat(prompt));
+        }
+        else if (ACTION_CHAT.equals(action)) STATUS.chatDispatching = false; // busy: not accepted, draft kept
         else if (ACTION_STOP.equals(action)) worker.execute(() -> { unload("stopped by you"); stopSelf(); });
         else if (ACTION_DELETE.equals(action)) { cancelDownload = true; worker.execute(this::deleteAll); }
         return START_NOT_STICKY;
@@ -128,6 +184,10 @@ public final class AetherionService extends Service {
                         r.supervisor().awaitOwnedExit();
                     }
                     STATUS.gateway = "off";
+                    if (STATUS.chatBusy) {
+                        STATUS.chatError = "Local request ended because the runtime service stopped.";
+                        STATUS.chatBusy = false;
+                    }
                     lease.close();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -188,20 +248,14 @@ public final class AetherionService extends Service {
             set(RuntimeState.ERROR, "verified model saved, but its selection could not be recorded");
             return;
         }
+        primeChatBudget(this);
         set(RuntimeState.IDLE, (r.reused ? "model already present and verified" : "model downloaded and verified")
             + (ch.launchAdmissibleNow ? "" : "; not enough free memory to start it right now"));
     }
 
     // --- runtime ----------------------------------------------------------------------------
     private Model installed() {
-        String id = prefs().getString("installed_model", null);
-        if (id == null) return null;
-        try {
-            Model m = Catalog.parse(asset("aetherion-models.v1.json")).byId(id);
-            return m != null && m.sha256.equals(prefs().getString("installed_sha256", "")) ? m : null;
-        } catch (IOException | RuntimeException e) {
-            return null;
-        }
+        return installedModel(this);
     }
 
     /** Build the runtime for the installed model (once) with full re-admission before every load. */
@@ -216,6 +270,7 @@ public final class AetherionService extends Service {
             new File(getFilesDir(), "logs/llama.log")));
         r = new SupervisedRuntime(sup, () -> readmit(m, model), m.edition, READY_TIMEOUT_MS);
         runtime = r;
+        STATUS.chatBudget = sup.promptBudget();
         return r;
     }
 
@@ -350,6 +405,45 @@ public final class AetherionService extends Service {
         sync();
     }
 
+    /** Native chat shares admission and in-flight accounting with browser inference. */
+    private void chat(String prompt) {
+        try {
+            Model m = installed();
+            if (m == null) {
+                STATUS.chatError = "Set up Aetherion first.";
+                return;
+            }
+            SupervisedRuntime r = runtimeFor(m);
+            // Refuse before loading if the message does not fit.
+            r.supervisor().validatePrompt(prompt);
+            ensureGateway(r);
+            String why = r.acquire();
+            if (why != null) {
+                STATUS.chatError = why;
+                set(RuntimeState.DEGRADED, why);
+                return;
+            }
+            try {
+                set(RuntimeState.GENERATING, "generating your message locally");
+                Supervisor.SelfTest result = r.supervisor().chat(prompt);
+                if (result.passed) {
+                    STATUS.chatReply = result.text;
+                    STATUS.tokensPerSecond = result.tokensPerSecond;
+                    STATUS.promptTokensPerSecond = result.promptTokensPerSecond;
+                } else {
+                    STATUS.chatError = result.error == null ? "Local generation failed." : result.error;
+                }
+            } finally {
+                r.release();
+                sync();
+            }
+        } catch (RuntimeException e) {
+            STATUS.chatError = e instanceof IllegalArgumentException ? e.getMessage() : "Local request failed.";
+        } finally {
+            STATUS.chatBusy = false;
+        }
+    }
+
     private void tick() {
         SupervisedRuntime r = runtime;
         if (r == null) return;
@@ -393,6 +487,11 @@ public final class AetherionService extends Service {
         }
         STATUS.modelId = null;
         STATUS.lastReply = null;
+        STATUS.chatPrompt = null;
+        STATUS.chatReply = null;
+        STATUS.chatError = null;
+        STATUS.chatBudget = 0;
+        STATUS.chatDraft = null;
         set(RuntimeState.UNINITIALIZED, "all Aetherion data on this device was deleted");
         stopSelf();
     }
