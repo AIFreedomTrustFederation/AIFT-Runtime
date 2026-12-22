@@ -393,6 +393,18 @@ class IdentityLayer:
         except FileNotFoundError:
             return []
 
+    def scope_record_count(self, scope: str) -> int | None:
+        """Records in one listed scope, or None when the journal cannot be read safely.
+
+        `scopes()` also lists symlinked or dangling scopes so `verify` can fail closed on
+        them. Reading those (or a malformed journal) raises `OSError`/`ValueError`; report
+        them as unreadable instead of letting inspection commands crash.
+        """
+        try:
+            return len(self.scope_records(scope))
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            return None
+
     def verify(self, origin: str | None) -> dict:
         return self.verify_scope(scope_for(origin))
 

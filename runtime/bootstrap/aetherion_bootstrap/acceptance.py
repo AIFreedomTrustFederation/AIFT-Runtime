@@ -637,6 +637,22 @@ def run_acceptance(args, *, device=None, existing_ports=EXISTING_SERVICES) -> tu
     return finish(None, sampler)
 
 
+def journal_scope_counts(layer) -> tuple[dict, list[str]]:
+    """Record counts per listed memory scope for the restart-persistence check.
+
+    Unsafe scopes that `scopes()` lists (dangling or symlinked journals or scope directories,
+    special files) and malformed journals are reported as unreadable (count None) instead of
+    raising, so the check records `restart_persistence` as fail rather than aborting the run.
+    """
+    counts, unreadable = {}, []
+    for sc in layer.scopes():
+        n = layer.scope_record_count(sc)
+        counts[sc] = n
+        if n is None:
+            unreadable.append(sc)
+    return counts, unreadable
+
+
 def _lifecycle(args, run, record, layout, cur, hw, admission, gw, pid_file, existing_ports, before):
     readiness = service.readiness_timeout(cur["model_size"], (hw.get("memory") or {}).get("total_mib"),
                                           hw.get("cpu_count"))
@@ -743,21 +759,33 @@ def _lifecycle(args, run, record, layout, cur, hw, admission, gw, pid_file, exis
         _chat(client, owner, f"Remember this test phrase: {marker}", max_tokens=8)
     layer = IdentityLayer(layout.home, journal=False)
     ident_before = json.dumps(layer.identity, sort_keys=True)
-    counts_before = {sc: len(layer.scope_records(sc)) for sc in layer.scopes()}
+    counts_before, unreadable_before = journal_scope_counts(layer)
     stop1 = gw.stop()
     gone = not service.owned_process_alive(pid_file) and service.port_free(args.gateway_port)
     res2 = gw.start(readiness * 2 + 120)
     layer2 = IdentityLayer(layout.home, journal=False)
-    counts_after = {sc: len(layer2.scope_records(sc)) for sc in layer2.scopes()}
-    verified = all(layer2.verify_scope(sc)["ok"] for sc in layer2.scopes())
-    found = (not marker) or any(marker in json.dumps(r) for sc in layer2.scopes() for r in layer2.scope_records(sc))
+    counts_after, unreadable_after = journal_scope_counts(layer2)
+    unreadable = sorted(set(unreadable_before) | set(unreadable_after))
+    try:
+        verified = not unreadable and all(layer2.verify_scope(sc)["ok"] for sc in layer2.scopes())
+    except OSError:
+        verified = False
+    found = not marker
+    if marker and not unreadable:
+        try:
+            found = any(marker in json.dumps(r) for sc in layer2.scopes()
+                        for r in layer2.scope_records(sc))
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            found = False
     persisted = (res2["ok"] and gone and json.dumps(layer2.identity, sort_keys=True) == ident_before
-                 and all(counts_after.get(k, 0) >= v for k, v in counts_before.items()) and verified and found)
+                 and all(isinstance(v, int) and isinstance(counts_after.get(k), int) and counts_after[k] >= v
+                     for k, v in counts_before.items()) and verified and found)
     ready2 = _wait_state(client, "ready", 30)[0] if res2["ok"] else False
     run.add("restart_persistence", "Identity and memory journal survive a clean restart",
             "pass" if persisted and ready2 else "fail",
             f"clean stop {stop1.get('stopped')}, ports released {gone}, restarted {res2['ok']}, journal verified {verified}"
-            + (f", test phrase found {found}" if marker else " (non-mutating; use --memory-write-test to write and read back)"),
+            + (f", test phrase found {found}" if marker else " (non-mutating; use --memory-write-test to write and read back)")
+            + (f", unreadable journal scopes {unreadable}" if unreadable else ""),
             journal_records=counts_after)
     if res2["ok"]:
         s3, inf3 = _chat(client, owner, "Say OK.", max_tokens=8)

@@ -506,6 +506,72 @@ class MemoryTests(unittest.TestCase):
             self.assertTrue((home / "identity" / "identity.json").exists())
 
 
+    def test_cli_memory_stats_reports_unsafe_scopes_without_crashing(self):
+        import contextlib
+        import io
+        cases = ("dangling_roots", "loop_roots", "dangling_scope_dir", "scope_file_symlink")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                layer = identity.IdentityLayer(home, journal=True)
+                layer.append(None, "user", "synthetic")
+                scope = home / "memory" / "local-owner"
+                roots = scope / "roots.jsonl"
+                try:
+                    if case == "dangling_roots":
+                        roots.unlink()
+                        roots.symlink_to(home / "missing")
+                    elif case == "loop_roots":
+                        roots.unlink()
+                        roots.symlink_to(roots)
+                    else:
+                        for child in scope.iterdir():
+                            child.unlink()
+                        scope.rmdir()
+                        if case == "dangling_scope_dir":
+                            scope.symlink_to(home / "missing-dir")
+                        else:
+                            target = home / "scope-is-a-file"
+                            target.write_text("not a directory\n")
+                            scope.symlink_to(target)
+                except (OSError, NotImplementedError):
+                    self.skipTest("symlinks unavailable")
+                self.assertIn("local-owner", layer.scopes())
+                self.assertIsNone(layer.scope_record_count("local-owner"))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = cli.main(["--home", str(home), "memory", "stats"])
+                self.assertEqual(code, 8)
+                report = json.loads(out.getvalue())
+                self.assertIsNone(report["journal_scopes"]["local-owner"])
+                self.assertEqual(report["unreadable_scopes"], ["local-owner"])
+                # memory verify still fails closed on the same state.
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["--home", str(home), "memory", "verify"]), 8)
+                self.assertFalse(layer.verify_scope("local-owner")["ok"])
+                # memory forget still refuses to delete through the link.
+                with self.assertRaises(ValueError):
+                    layer.forget_scope("local-owner")
+                self.assertTrue(scope.is_symlink() or roots.is_symlink())
+
+    def test_cli_memory_stats_healthy_and_missing_scopes_unchanged(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["--home", str(home), "memory", "stats"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["journal_scopes"], {})
+            identity.IdentityLayer(home, journal=True).append(None, "user", "synthetic")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["--home", str(home), "memory", "stats"]), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["journal_scopes"], {"local-owner": 1})
+            self.assertNotIn("unreadable_scopes", report)
+
+
 class GatewayIntegrationTests(unittest.TestCase):
     """Real gateway + fake loopback upstream: identity injection and consent-gated journaling."""
 

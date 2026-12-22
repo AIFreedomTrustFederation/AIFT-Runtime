@@ -438,3 +438,82 @@ def free_port() -> int:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+UNSAFE_SCOPE_CASES = ("dangling_roots", "loop_roots", "dangling_scope_dir", "scope_file_symlink")
+
+
+def make_unsafe_scope(home: Path, case: str) -> None:
+    """Turn memory/local-owner into one of the unsafe states scopes() lists but cannot read."""
+    from aetherion_bootstrap import identity
+    layer = identity.IdentityLayer(home, journal=True)
+    layer.append(None, "user", "synthetic")
+    d = home / "memory" / "local-owner"
+    roots = d / "roots.jsonl"
+    if case == "dangling_roots":
+        roots.unlink()
+        roots.symlink_to(home / "missing")
+    elif case == "loop_roots":
+        roots.unlink()
+        roots.symlink_to(roots)
+    else:
+        for child in d.iterdir():
+            child.unlink()
+        d.rmdir()
+        if case == "dangling_scope_dir":
+            d.symlink_to(home / "missing-dir")
+        else:
+            target = home / "scope-is-a-file"
+            target.write_text("not a directory\n")
+            d.symlink_to(target)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc for process ownership")
+class UnsafeScopeRestartTests(unittest.TestCase):
+    def test_unsafe_scopes_record_restart_persistence_fail_without_aborting(self):
+        import contextlib
+        import io
+        from aetherion_bootstrap import identity
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        binary = build_fake_server(tmp)
+        if binary is None:
+            self.skipTest("no C compiler / Python headers to build the fake llama-server fixture")
+        try:
+            (tmp / "probe").symlink_to(tmp / "nowhere")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        for case in UNSAFE_SCOPE_CASES:
+            with self.subTest(case=case):
+                home = tmp / case / "home"
+                layout = install.Layout(home)
+                layout.ensure()
+                model = layout.models / "fixture.gguf"
+                model.write_bytes(os.urandom(64 * 1024))
+                lic = home / "LICENSE-fixture"
+                lic.write_text("Apache-2.0 (fixture)\n")
+                install.write_secret(layout.upstream_key)
+                install.write_secret(layout.gateway_token)
+                slot = {"edition": "community", "license_id": "Apache-2.0", "license_file": str(lic),
+                        "notice_file": None, "manifest_version": "test", "runtime_target": "linux-x64",
+                        "runtime_sha256": "0" * 64, "runtime_bin": str(binary),
+                        "runtime_binary_sha256": service_sha(binary), "model_id": "fixture-0",
+                        "model_sha256": service_sha(model), "model_size": model.stat().st_size,
+                        "model_path": str(model), "ctx_size": 512, "resources": {}, "min_ram_mib": 0,
+                        "chat_template": None}
+                install.activate(layout, slot)
+                make_unsafe_scope(home, case)
+                args = argparse.Namespace(home=str(home), gateway_port=free_port(), upstream_port=free_port(),
+                                          idle_seconds=0, origin="https://aifreedomtrust.com", archive=None,
+                                          attest=False, memory_write_test=True, out=None, wait_for_resources=0)
+                device = acceptance.device_identity(lambda _k: None, android=False)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    record, code = acceptance.run_acceptance(args, device=device, existing_ports={})
+                by_id = {c["id"]: c for c in record["checks"]}
+                self.assertNotIn("aborted", by_id, by_id.get("aborted"))
+                self.assertIn("restart_persistence", by_id)
+                self.assertEqual(by_id["restart_persistence"]["status"], "fail")
+                self.assertIn("unreadable journal scopes ['local-owner']", by_id["restart_persistence"]["detail"])
+                self.assertIn("shutdown", by_id, "the run continues past restart_persistence")
+                counts, unreadable = acceptance.journal_scope_counts(identity.IdentityLayer(home, journal=False))
+                self.assertEqual((counts, unreadable), ({"local-owner": None}, ["local-owner"]))

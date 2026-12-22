@@ -578,8 +578,15 @@ def cmd_memory(args) -> int:
         return 0 if result["status"] == "deleted" else 8
     scopes = layer.scopes()
     if args.action == "stats":
-        _print({"identity": layer.identity["name"], "journal_scopes": {sc: len(layer.scope_records(sc)) for sc in scopes}})
-        return 0
+        counts = {sc: layer.scope_record_count(sc) for sc in scopes}
+        unreadable = [sc for sc, n in counts.items() if n is None]
+        report = {"identity": layer.identity["name"], "journal_scopes": counts}
+        if unreadable:
+            # Listed but unsafe/unreadable scopes are reported (never counted as empty), like
+            # `memory verify` reports them with ok: false and exit 8.
+            report["unreadable_scopes"] = unreadable
+        _print(report)
+        return 8 if unreadable else 0
     results = {sc: layer.verify_scope(sc) for sc in scopes}
     _print(results)
     return 0 if all(r["ok"] for r in results.values()) else 8
