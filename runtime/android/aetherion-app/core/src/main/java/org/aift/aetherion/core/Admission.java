@@ -70,6 +70,15 @@ public final class Admission {
         return launch(m, m.contextDefault, d);
     }
 
+    /**
+     * The context an Android launch of {@code m} will use. It depends only on catalog metadata, never on
+     * measured memory, so the app can show the exact prompt limit before the runtime exists.
+     */
+    public static int androidContext(Model m) {
+        boolean valid = m.size > 0 && m.minRamMib >= 0 && m.contextDefault > 0;
+        return valid ? Math.min(m.contextDefault, ANDROID_MAX_CONTEXT) : m.contextDefault;
+    }
+
     /** Port of manifest.launch_admission with an explicit context_default (as choose() passes). */
     public static Launch launch(Model m, int contextDefault, Device d) {
         boolean valid = m.size > 0 && m.minRamMib >= 0 && contextDefault > 0;

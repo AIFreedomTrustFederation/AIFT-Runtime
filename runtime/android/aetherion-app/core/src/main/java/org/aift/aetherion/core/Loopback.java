@@ -25,34 +25,38 @@ public final class Loopback {
     private Loopback() {}
 
     public static Reply call(int port, String method, String path, String bearer, String json, int timeoutMs) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
-        c.setRequestMethod(method);
-        c.setConnectTimeout(Math.min(timeoutMs, 5000));
-        c.setReadTimeout(timeoutMs);
-        c.setInstanceFollowRedirects(false);
-        if (bearer != null) c.setRequestProperty("Authorization", "Bearer " + bearer);
-        if (json != null) {
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json");
-            try (OutputStream o = c.getOutputStream()) {
-                o.write(json.getBytes(StandardCharsets.UTF_8));
-            }
-        }
-        int code = c.getResponseCode();
-        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
-        ByteArrayOutputStream b = new ByteArrayOutputStream();
-        if (in != null) {
-            try (InputStream s = in) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = s.read(buf)) > 0) {
-                    if (b.size() + n > 4 << 20) throw new IOException("response over 4 MiB");
-                    b.write(buf, 0, n);
+        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path)
+            .openConnection(java.net.Proxy.NO_PROXY);
+        try {
+            c.setRequestMethod(method);
+            c.setConnectTimeout(Math.min(timeoutMs, 5000));
+            c.setReadTimeout(timeoutMs);
+            c.setInstanceFollowRedirects(false);
+            if (bearer != null) c.setRequestProperty("Authorization", "Bearer " + bearer);
+            if (json != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json");
+                try (OutputStream o = c.getOutputStream()) {
+                    o.write(json.getBytes(StandardCharsets.UTF_8));
                 }
             }
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            if (in != null) {
+                try (InputStream s = in) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = s.read(buf)) > 0) {
+                        if (b.size() + n > 4 << 20) throw new IOException("response over 4 MiB");
+                        b.write(buf, 0, n);
+                    }
+                }
+            }
+            return new Reply(code, b.toString("UTF-8"));
+        } finally {
+            c.disconnect();
         }
-        c.disconnect();
-        return new Reply(code, b.toString("UTF-8"));
     }
 
     /** True if nothing is listening on 127.0.0.1:port (checked by binding, then releasing). */
