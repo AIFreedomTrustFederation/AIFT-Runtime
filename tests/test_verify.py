@@ -98,5 +98,25 @@ repo_name() { printf '%s\n' "${1##*/}"; }
         self.assertIn('## second repo', self.report())
         self.assertIn('Failed checks: 1', self.report())
 
+class CheckoutVerifyTests(unittest.TestCase):
+    """verify.sh must work from a plain checkout with no installed ~/AIFT/runtime."""
+
+    def test_checkout_verify_uses_sibling_common_and_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, workspace = root / 'home', root / 'workspace'
+            home.mkdir()
+            repo = workspace / 'docs-only'
+            repo.mkdir(parents=True)
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            env = dict(os.environ, HOME=str(home), AIFT_WORKSPACE=str(workspace))
+            env.pop('AIFT_RUNTIME_DIR', None)
+            result = subprocess.run([BASH, '-c', f'source "{SCRIPT}" && aift_verify'], cwd=root,
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((home / 'AIFT').exists())
+            report = (workspace / 'reports/verify-report.md').read_text()
+            self.assertIn('## docs-only', report)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

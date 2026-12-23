@@ -123,14 +123,21 @@ def self_test(port: int, token: str, timeout: float = 120.0) -> dict:
         text = out["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
         return {"passed": False, "error": "no choices in response"}
-    timings = out.get("timings") or {}
-    usage = out.get("usage") or {}
+    timings = out.get("timings")
+    usage = out.get("usage")
+    timings = timings if isinstance(timings, dict) else {}
+    usage = usage if isinstance(usage, dict) else {}
+    tokens = usage.get("completion_tokens")
+    generated = type(tokens) is int and tokens > 0
+    output = text.strip() if isinstance(text, str) else ""
+    passed = bool(output and generated)
     return {
-        "passed": bool(text and text.strip()),
-        "text": text.strip()[:200],
-        "completion_tokens": usage.get("completion_tokens"),
+        "passed": passed,
+        "text": output[:200],
+        "completion_tokens": tokens if generated else None,
         "predicted_per_second": timings.get("predicted_per_second"),
         "elapsed_seconds": round(elapsed, 3),
+        **({} if passed else {"error": "missing nonempty output or measured positive completion tokens"}),
     }
 
 

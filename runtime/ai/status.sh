@@ -1,8 +1,13 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
+# Prefer the installed workspace runtime; fall back to this checkout.
+if [ -z "${AIFT_RUNTIME_DIR:-}" ]; then
+  if [ -d "$HOME/AIFT/runtime" ]; then AIFT_RUNTIME_DIR="$HOME/AIFT/runtime"
+  else AIFT_RUNTIME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; fi
+fi
 
 set -o pipefail
 
-AI_HOME="$HOME/AIFT/runtime/ai"
+AI_HOME="$AIFT_RUNTIME_DIR/ai"
 LIVE_PID=""
 
 if [ -f "$AI_HOME/aetherion.pid" ]; then

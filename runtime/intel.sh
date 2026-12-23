@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-source "$HOME/AIFT/runtime/common.sh"
-source "$HOME/AIFT/runtime/repo.sh"
+# Prefer the installed workspace runtime; fall back to this checkout.
+if [ -z "${AIFT_RUNTIME_DIR:-}" ]; then
+  if [ -d "$HOME/AIFT/runtime" ]; then AIFT_RUNTIME_DIR="$HOME/AIFT/runtime"
+  else AIFT_RUNTIME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; fi
+fi
+source "$AIFT_RUNTIME_DIR/common.sh"
+source "$AIFT_RUNTIME_DIR/repo.sh"
 
 safe_find_json() {
   local p="$1"
@@ -77,6 +82,17 @@ JSON
       echo
     done < <(repo_paths)
   } > "$report"
+
+  if [ -n "${AIFT_LIVING_GENOME_MANIFEST:-}" ]; then
+    local adapter="${AIFT_HOME:-$(pwd)}/runtime/living_genome.py"
+    if [ -f "$adapter" ]; then
+      mkdir -p "$AIFT_INTEL"
+      python3 "$adapter" discover --manifest "$AIFT_LIVING_GENOME_MANIFEST" > "$AIFT_INTEL/living-genome.json"
+      python3 "$adapter" attribution --manifest "$AIFT_LIVING_GENOME_MANIFEST" > "$AIFT_INTEL/living-genome-attribution.json"
+      python3 "$adapter" classify --manifest "$AIFT_LIVING_GENOME_MANIFEST" > "$AIFT_INTEL/living-genome-classification.json"
+      echo "Living Genome adapter: $AIFT_INTEL/living-genome.json"
+    fi
+  fi
 
   echo "Intelligence written."
 }

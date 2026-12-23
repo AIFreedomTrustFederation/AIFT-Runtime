@@ -41,7 +41,11 @@ repo_paths() { printf '%s\\n' "$MOCK_REPO"; }
 repo_name() { basename "$1"; }
 ''')
         self.env = os.environ.copy()
-        self.env.update(HOME=str(self.home), MOCK_REPO=str(self.repo), GIT_CONFIG_GLOBAL=os.devnull)
+        self.env.update(HOME=str(self.home), MOCK_REPO=str(self.repo),
+                        # pull.sh writes safe.directory with `git config --global`.
+                        # Git replaces the config file via lock+rename, so pointing
+                        # it at os.devnull replaced /dev/null itself when run as root.
+                        GIT_CONFIG_GLOBAL=str(self.root / 'gitconfig'))
 
     def git(self, *args, cwd=None):
         return subprocess.run([GIT, *args], cwd=cwd or self.repo,

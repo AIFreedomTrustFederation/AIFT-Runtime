@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 set -e
 
@@ -14,7 +14,7 @@ echo
 echo "[1/5] Fixing start.sh..."
 
 cat > runtime/ai/start.sh <<'SCRIPT'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 
 set -e
 
