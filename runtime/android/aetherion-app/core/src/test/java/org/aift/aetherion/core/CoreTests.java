@@ -36,6 +36,12 @@ public final class CoreTests {
         run("spectral palette, lifecycle truth and readable ink", CoreTests::spectral);
         run("native chat request bounds and JSON fidelity", CoreTests::nativeChat);
         run("opt-in session context, order, bounds and clearing", CoreTests::sessionContext);
+        run("native streaming: incremental UTF-8 pieces, timings, request ids", StreamTests::streaming);
+        run("native cancellation: stalled upstream, other request unaffected, pre-cancel", StreamTests::cancellation);
+        run("native stream bounds: stall, duration, reply bytes, line bytes, incomplete, HTTP", StreamTests::bounds);
+        run("chat turn: exactly-once release, refusal, consent and clear respected", StreamTests::turns);
+        run("expiry or Stop before a buffered [DONE] is never COMPLETED or recorded", StreamTests::expiryBeforeDone);
+        run("Stop during slow admission: no generation, released exactly once", StreamTests::cancelDuringAdmission);
         run("prompt limit is known from the installed model before the runtime exists", () -> configuredPromptBudget(catalogJson));
         run("provisioning: verify, resume, reject, reuse", CoreTests::provisioning);
         run("supervisor: start, self-test, crash recovery, budget, busy port, unload", () -> supervisor(fakeServer));
@@ -355,6 +361,8 @@ public final class CoreTests {
                 eq(1, plan.includedPairs, "fixture turn carries previous complete exchange");
                 Supervisor.SelfTest followUp = s.chat(plan);
                 check(followUp.passed, "multi-turn fixture response: " + followUp.error);
+                NativeStream.Result streamed = s.chatStream(plan, new NativeStream.Request(), x -> {}, NativeStream.Limits.CHAT);
+                check(streamed.completed() && streamed.text.contains("Fake reply"), "streamed fixture response: " + streamed.error);
                 check(!s.chat("é".repeat(129)).passed, "oversized request refused");
                 check(!chat.maybeUnload(0, System.currentTimeMillis()), "active chat blocks idle unload");
             } finally {

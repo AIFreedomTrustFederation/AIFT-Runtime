@@ -183,6 +183,19 @@ public final class Supervisor {
         return complete(plan.body, 120_000);
     }
 
+    /** Stream a planned native chat turn from our own runtime; cancellable through {@code req}. */
+    public NativeStream.Result chatStream(NativeChat.Plan plan, NativeStream.Request req, NativeStream.Sink sink,
+                                          NativeStream.Limits limits) {
+        String key;
+        synchronized (this) {
+            if (!state.servesInference() || process == null || !process.isAlive())
+                return NativeStream.failed(req, "runtime is " + state);
+            key = keyQuiet();
+        }
+        if (key == null || key.isEmpty()) return NativeStream.failed(req, "local runtime key unavailable");
+        return NativeStream.run(cfg.port, key, plan.streamingBody(), req, sink, limits);
+    }
+
     public void validatePrompt(String prompt) {
         NativeChat.request(prompt, cfg.ctx);
     }

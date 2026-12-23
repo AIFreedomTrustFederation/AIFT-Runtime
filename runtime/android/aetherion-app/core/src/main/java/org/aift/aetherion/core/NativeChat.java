@@ -36,6 +36,13 @@ public final class NativeChat {
         final String body;
         public final int includedPairs;
         final long generation;
+        /** The same bounded request, streamed (server-sent events) instead of returned whole. */
+        String streamingBody() {
+            String off = "\"stream\":false}";
+            if (!body.endsWith(off)) throw new IllegalStateException("unexpected chat body");
+            return body.substring(0, body.length() - off.length()) + "\"stream\":true}";
+        }
+
         private Plan(String body, int includedPairs, long generation) {
             this.body = body;
             this.includedPairs = includedPairs;

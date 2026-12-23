@@ -26,8 +26,10 @@ import org.aift.aetherion.core.Catalog;
 import org.aift.aetherion.core.Gateway;
 import org.aift.aetherion.core.Loopback;
 import org.aift.aetherion.core.Model;
+import org.aift.aetherion.core.ChatTurn;
 import org.aift.aetherion.core.NativeChat;
 import org.aift.aetherion.core.MaintenanceGate;
+import org.aift.aetherion.core.NativeStream;
 import org.aift.aetherion.core.Provisioner;
 import org.aift.aetherion.core.Readiness;
 import org.aift.aetherion.core.RuntimeState;
@@ -68,6 +70,8 @@ public final class AetherionService extends Service {
         volatile String gateway = "off";
         volatile String pairingCode, pairingOrigin;
         volatile String chatPrompt, chatReply, chatError;
+        /** The current native request's id and truthful phase: queued, generating, stopping, then its outcome. */
+        volatile String chatRequestId, chatPhase;
         /** Unsent composer text, kept in memory only so it survives activity recreation; never stored. */
         volatile String chatDraft;
         volatile boolean chatBusy, chatUseContext;
@@ -80,6 +84,18 @@ public final class AetherionService extends Service {
 
     static final Status STATUS = new Status();
     private static final NativeChat.Session CHAT_SESSION = new NativeChat.Session();
+    private static volatile NativeStream.Request activeChat;
+
+    /**
+     * Stop one native request immediately, from any thread. Only the request with this id is
+     * affected: browser-gateway inference and every other service keep running.
+     */
+    static boolean cancelChat(String requestId) {
+        NativeStream.Request r = activeChat;
+        if (r == null || requestId == null || !r.id.equals(requestId) || !r.cancel()) return false;
+        STATUS.chatPhase = "stopping";
+        return true;
+    }
 
     static void setChatContextEnabled(boolean enabled) {
         synchronized (CHAT_SESSION) {
@@ -154,6 +170,8 @@ public final class AetherionService extends Service {
                         STATUS.chatPrompt = intent.getStringExtra(EXTRA_PROMPT);
                         STATUS.chatIncludedPairs = 0;
                         STATUS.chatReply = null;
+                        STATUS.chatRequestId = null;
+                        STATUS.chatPhase = "not admitted";
                         STATUS.chatError = "Aetherion is preparing an update. Try again shortly.";
                     }
                 }
@@ -180,16 +198,33 @@ public final class AetherionService extends Service {
             STATUS.chatError = null;
             STATUS.chatIncludedPairs = 0;
             boolean include = STATUS.chatUseContext;
-            worker.execute(() -> chat(prompt, include));
+            NativeStream.Request req = new NativeStream.Request();
+            activeChat = req;
+            STATUS.chatRequestId = req.id;
+            STATUS.chatPhase = "queued";
+            worker.execute(() -> chat(prompt, include, req));
         }
         else if (ACTION_CHAT.equals(action)) STATUS.chatDispatching = false; // busy: not accepted, draft kept
-        else if (ACTION_STOP.equals(action)) worker.execute(() -> { unload("stopped by you"); stopSelf(); });
-        else if (ACTION_DELETE.equals(action)) { cancelDownload = true; worker.execute(this::deleteAll); }
+        else if (ACTION_STOP.equals(action)) {
+            // Stop our own native request now rather than queueing the unload behind it.
+            NativeStream.Request r = activeChat;
+            if (r != null) cancelChat(r.id);
+            worker.execute(() -> { unload("stopped by you"); stopSelf(); });
+        }
+        else if (ACTION_DELETE.equals(action)) {
+            // Deletion must not wait behind a streaming reply: stop it, then delete on the worker.
+            NativeStream.Request r = activeChat;
+            if (r != null) cancelChat(r.id);
+            cancelDownload = true;
+            worker.execute(this::deleteAll);
+        }
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        NativeStream.Request pending = activeChat;
+        if (pending != null) pending.cancel();
         resetChatContext();
         cancelDownload = true;
         worker.shutdownNow();
@@ -212,6 +247,9 @@ public final class AetherionService extends Service {
                     }
                     STATUS.gateway = "off";
                     if (STATUS.chatBusy) {
+                        // A queued request dropped by shutdownNow() never reaches chat()'s finally.
+                        if (activeChat == pending) activeChat = null;
+                        STATUS.chatPhase = "ended because the runtime service stopped";
                         STATUS.chatError = "Local request ended because the runtime service stopped.";
                         STATUS.chatBusy = false;
                     }
@@ -433,46 +471,73 @@ public final class AetherionService extends Service {
         sync();
     }
 
-    /** Native chat shares admission and in-flight accounting with browser inference. */
-    private void chat(String prompt, boolean includeHistory) {
+    /**
+     * Native chat shares admission and in-flight accounting with browser inference. The reply
+     * streams into STATUS as it is generated; the turn is released exactly once (ChatTurn), and
+     * only a complete reply planned against the current session enters session context.
+     */
+    private void chat(String prompt, boolean includeHistory, NativeStream.Request req) {
         try {
+            if (req.cancelled()) {
+                STATUS.chatPhase = "stopped before it started";
+                return;
+            }
             Model m = installed();
             if (m == null) {
                 STATUS.chatError = "Set up Aetherion first.";
+                STATUS.chatPhase = "not started";
                 return;
             }
             SupervisedRuntime r = runtimeFor(m);
+            boolean record = includeHistory && STATUS.chatUseContext;
             // Refuse before loading if the message does not fit.
-            NativeChat.Plan plan = r.supervisor().planChat(CHAT_SESSION, prompt, includeHistory && STATUS.chatUseContext);
+            NativeChat.Plan plan = r.supervisor().planChat(CHAT_SESSION, prompt, record);
             ensureGateway(r);
-            String why = r.acquire();
-            if (why != null) {
-                STATUS.chatError = why;
-                set(RuntimeState.DEGRADED, why);
+            STATUS.chatIncludedPairs = plan.includedPairs;
+            ChatTurn.Outcome o = ChatTurn.run(r,
+                (p, q, sink) -> {
+                    STATUS.chatPhase = "generating";
+                    set(RuntimeState.GENERATING, "generating your message locally");
+                    return r.supervisor().chatStream(p, q, sink, NativeStream.Limits.CHAT);
+                },
+                CHAT_SESSION, plan, prompt, record, req,
+                text -> { if (activeChat == req) STATUS.chatReply = text; });
+            if (o.refused != null) {
+                STATUS.chatError = o.refused;
+                STATUS.chatPhase = "not admitted";
+                set(RuntimeState.DEGRADED, o.refused);
                 return;
             }
-            try {
-                set(RuntimeState.GENERATING, "generating your message locally");
-                STATUS.chatIncludedPairs = plan.includedPairs;
-                Supervisor.SelfTest result = r.supervisor().chat(plan);
-                if (result.passed) {
-                    STATUS.chatReply = result.text;
-                    synchronized (CHAT_SESSION) {
-                        if (includeHistory && STATUS.chatUseContext) CHAT_SESSION.record(plan, prompt, result.text);
-                    }
-                    STATUS.tokensPerSecond = result.tokensPerSecond;
-                    STATUS.promptTokensPerSecond = result.promptTokensPerSecond;
-                } else {
-                    STATUS.chatError = result.error == null ? "Local generation failed." : result.error;
-                }
-            } finally {
-                r.release();
-                sync();
+            NativeStream.Result res = o.result;
+            STATUS.chatReply = res.text == null || res.text.isEmpty() ? null : res.text;
+            switch (res.outcome) {
+                case COMPLETED:
+                    STATUS.chatPhase = "complete";
+                    STATUS.tokensPerSecond = res.tokensPerSecond;
+                    STATUS.promptTokensPerSecond = res.promptTokensPerSecond;
+                    break;
+                case CANCELLED:
+                    STATUS.chatPhase = "stopped by you";
+                    break;
+                case TIMED_OUT:
+                    STATUS.chatPhase = "timed out";
+                    STATUS.chatError = res.error;
+                    break;
+                case TRUNCATED:
+                    STATUS.chatPhase = "cut off at the reply limit";
+                    STATUS.chatError = res.error;
+                    break;
+                default:
+                    STATUS.chatPhase = "failed";
+                    STATUS.chatError = res.error == null ? "Local generation failed." : res.error;
             }
         } catch (RuntimeException e) {
             STATUS.chatError = e instanceof IllegalArgumentException ? e.getMessage() : "Local request failed.";
+            STATUS.chatPhase = "failed";
         } finally {
+            if (activeChat == req) activeChat = null;
             STATUS.chatBusy = false;
+            sync();
         }
     }
 
