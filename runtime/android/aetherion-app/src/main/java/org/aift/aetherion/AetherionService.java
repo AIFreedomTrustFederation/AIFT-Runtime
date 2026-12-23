@@ -70,15 +70,38 @@ public final class AetherionService extends Service {
         volatile String chatPrompt, chatReply, chatError;
         /** Unsent composer text, kept in memory only so it survives activity recreation; never stored. */
         volatile String chatDraft;
-        volatile boolean chatBusy;
+        volatile boolean chatBusy, chatUseContext;
         /** Send was dispatched and the service has not yet accepted or refused it. */
         volatile boolean chatDispatching;
         volatile long chatDispatchedAt;
-        volatile int chatBudget;
+        volatile int chatBudget, chatIncludedPairs;
         volatile long pairingExpires;
     }
 
     static final Status STATUS = new Status();
+    private static final NativeChat.Session CHAT_SESSION = new NativeChat.Session();
+
+    static void setChatContextEnabled(boolean enabled) {
+        synchronized (CHAT_SESSION) {
+            if (STATUS.chatBusy) return;
+            STATUS.chatUseContext = enabled;
+            if (!enabled) CHAT_SESSION.clear();
+        }
+    }
+
+    static void clearChatContext() {
+        synchronized (CHAT_SESSION) {
+            CHAT_SESSION.clear();
+            STATUS.chatIncludedPairs = 0;
+        }
+    }
+
+    private static void resetChatContext() {
+        synchronized (CHAT_SESSION) {
+            STATUS.chatUseContext = false;
+            clearChatContext();
+        }
+    }
 
     /** The verified installed model, or null. Usable from the activity without starting the service. */
     static Model installedModel(Context c) {
@@ -129,6 +152,7 @@ public final class AetherionService extends Service {
                     STATUS.chatDispatching = false;
                     if (!STATUS.chatBusy) {
                         STATUS.chatPrompt = intent.getStringExtra(EXTRA_PROMPT);
+                        STATUS.chatIncludedPairs = 0;
                         STATUS.chatReply = null;
                         STATUS.chatError = "Aetherion is preparing an update. Try again shortly.";
                     }
@@ -154,7 +178,9 @@ public final class AetherionService extends Service {
             STATUS.chatPrompt = prompt;
             STATUS.chatReply = null;
             STATUS.chatError = null;
-            worker.execute(() -> chat(prompt));
+            STATUS.chatIncludedPairs = 0;
+            boolean include = STATUS.chatUseContext;
+            worker.execute(() -> chat(prompt, include));
         }
         else if (ACTION_CHAT.equals(action)) STATUS.chatDispatching = false; // busy: not accepted, draft kept
         else if (ACTION_STOP.equals(action)) worker.execute(() -> { unload("stopped by you"); stopSelf(); });
@@ -164,6 +190,7 @@ public final class AetherionService extends Service {
 
     @Override
     public void onDestroy() {
+        resetChatContext();
         cancelDownload = true;
         worker.shutdownNow();
         MaintenanceGate.Lease lease = serviceWork;
@@ -204,6 +231,7 @@ public final class AetherionService extends Service {
 
     // --- first run --------------------------------------------------------------------------
     private void setup() {
+        resetChatContext();
         set(RuntimeState.DISCOVERING, "checking this device");
         Catalog catalog;
         try {
@@ -406,7 +434,7 @@ public final class AetherionService extends Service {
     }
 
     /** Native chat shares admission and in-flight accounting with browser inference. */
-    private void chat(String prompt) {
+    private void chat(String prompt, boolean includeHistory) {
         try {
             Model m = installed();
             if (m == null) {
@@ -415,7 +443,7 @@ public final class AetherionService extends Service {
             }
             SupervisedRuntime r = runtimeFor(m);
             // Refuse before loading if the message does not fit.
-            r.supervisor().validatePrompt(prompt);
+            NativeChat.Plan plan = r.supervisor().planChat(CHAT_SESSION, prompt, includeHistory && STATUS.chatUseContext);
             ensureGateway(r);
             String why = r.acquire();
             if (why != null) {
@@ -425,9 +453,13 @@ public final class AetherionService extends Service {
             }
             try {
                 set(RuntimeState.GENERATING, "generating your message locally");
-                Supervisor.SelfTest result = r.supervisor().chat(prompt);
+                STATUS.chatIncludedPairs = plan.includedPairs;
+                Supervisor.SelfTest result = r.supervisor().chat(plan);
                 if (result.passed) {
                     STATUS.chatReply = result.text;
+                    synchronized (CHAT_SESSION) {
+                        if (includeHistory && STATUS.chatUseContext) CHAT_SESSION.record(prompt, result.text);
+                    }
                     STATUS.tokensPerSecond = result.tokensPerSecond;
                     STATUS.promptTokensPerSecond = result.promptTokensPerSecond;
                 } else {
@@ -456,6 +488,7 @@ public final class AetherionService extends Service {
     }
 
     private boolean unload(String why) {
+        resetChatContext();
         cancelDeferred();
         Gateway g = gateway;
         gateway = null;

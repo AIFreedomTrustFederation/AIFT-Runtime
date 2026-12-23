@@ -174,6 +174,15 @@ public final class Supervisor {
         }
     }
 
+    /** Plan against the actual active context, never a UI-supplied context size. */
+    public NativeChat.Plan planChat(NativeChat.Session session, String prompt, boolean includeHistory) {
+        return session.plan(prompt, cfg.ctx, includeHistory);
+    }
+
+    public SelfTest chat(NativeChat.Plan plan) {
+        return complete(plan.body, 120_000);
+    }
+
     public void validatePrompt(String prompt) {
         NativeChat.request(prompt, cfg.ctx);
     }
