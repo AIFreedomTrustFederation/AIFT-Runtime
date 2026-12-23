@@ -123,6 +123,15 @@ public final class CoreTests {
         session.record("private", "reply");
         session.clear();
         eq(0, session.plan("now", 512, true).includedPairs, "clear removes context");
+        // A reply generated while the owner pressed Clear must not re-enter the cleared session.
+        NativeChat.Plan inFlight = session.plan("before clear", 512, true);
+        session.clear();
+        check(!session.record(inFlight, "before clear", "late reply"), "stale plan refused after clear");
+        eq(0, session.size(), "clear during generation leaves the session empty");
+        NativeChat.Plan fresh = session.plan("after clear", 512, true);
+        check(session.record(fresh, "after clear", "reply"), "plan made after clear records");
+        eq(1, session.size(), "fresh exchange kept");
+        check(!session.record(null, "x", "y"), "no plan, no record");
     }
 
     static void spectral() {
