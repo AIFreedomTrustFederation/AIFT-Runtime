@@ -9,7 +9,7 @@ public enum SpectralPhase {
     GREENSHIFT("Greenshift", "Federation", 0xFF00852C, 0xFF62ED96),
     BLUESHIFT("Blueshift", "Expression", 0xFF0047CC, 0xFF83B5FF),
     INDIGO("Indigo", "Intelligence", 0xFF24118F, 0xFFB5A9FF),
-    VIOLET("Violet", "Emergence", 0xFF7900B8, 0xFFD79BFF),
+    VIOLET("Purpleshift", "Emergence", 0xFF800080, 0xFFE5A3FF),
     WHITESHIFT("Whiteshift", "Unity", 0xFFFFFFFF, 0xFFFFFFFF);
 
     public final String title, movement;

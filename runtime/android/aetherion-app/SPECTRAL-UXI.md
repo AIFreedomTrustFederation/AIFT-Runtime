@@ -1,6 +1,6 @@
 # Aetherion Spectral UXI
 
-Presentation-only first native design slice. The spectrum runs **Blackshift → Redshift → Sacral → Solar → Greenshift → Blueshift → Indigo → Violet → Whiteshift**, bottom to top. Seven chakra-inspired movements sit between the two endpoints. These proposed functional labels are not a new Federation doctrinal definition.
+Presentation-only first native design slice. The spectrum runs **Blackshift → Redshift → Sacral → Solar → Greenshift → Blueshift → Indigo → Purpleshift (violet) → Whiteshift**, bottom to top. Seven chakra-inspired movements sit between the two endpoints. These proposed functional labels are not a new Federation doctrinal definition.
 
 | Phase | Deep pigment | Proposed movement |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ Presentation-only first native design slice. The spectrum runs **Blackshift → 
 | Greenshift | #00852C | Federation |
 | Blueshift | #0047CC | Expression |
 | Indigo | #24118F | Intelligence |
-| Violet | #7900B8 | Emergence |
+| Purpleshift (violet) | #800080 | Emergence |
 | Whiteshift | #FFFFFF | Unity |
 
 The Java core enum owns the palette and maps actual service state. The tree is a static Canvas drawing: no animation loop, GPU dependency, network access or new service. Its ring updates on actual state transitions; the native text status remains authoritative. Calm mode removes optional geometry and persists locally. White is the crown, not a claim of successful inference. Indigo/Violet/Whiteshift are currently vocabulary only, not fake memory, integration or completion signals.
