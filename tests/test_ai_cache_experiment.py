@@ -1,8 +1,10 @@
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
-import unittest
-from unittest.mock import patch, MagicMock
 import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
 
 spec = importlib.util.spec_from_file_location("cache_experiment", Path(__file__).resolve().parents[1] / "runtime/ai/cache_experiment.py")
 m = importlib.util.module_from_spec(spec)
@@ -19,6 +21,7 @@ class CacheExperimentTests(unittest.TestCase):
     def test_acceptance(self):
         result = m.evaluate(arm(), arm(40, 1), arm())
         self.assertEqual(result["status"], "synthetic_gates_passed")
+        self.assertTrue(result["checks"]["cold_control_zero_cache"])
 
     def test_performance_failure(self):
         self.assertEqual(m.evaluate(arm(), arm(90, 1.9), arm())["status"], "synthetic_gates_failed")
@@ -67,7 +70,6 @@ class CacheExperimentTests(unittest.TestCase):
         self.assertEqual(a[0], b[0])
         self.assertNotIn("COBALT", a[1]["content"])
         self.assertNotIn("ORCHID", b[1]["content"])
-
 
     def test_token_geometry(self):
         prompts = [[1] * 420 + [2 + i % 2] * 320 for i in range(m.SWITCHES + 1)]
@@ -138,6 +140,102 @@ class CacheExperimentTests(unittest.TestCase):
     def test_cold_server_flag(self):
         self.assertIn("--no-cache-prompt", m.command("/bin", "/model", "/key", 0, 2))
         self.assertFalse(m.completion_payload(0, 0)["cache_prompt"])
+
+    def test_thermal_and_pressure_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            z0 = root / "thermal" / "thermal_zone0"
+            z1 = root / "thermal" / "thermal_zone1"
+            z0.mkdir(parents=True)
+            z1.mkdir(parents=True)
+            (z0 / "temp").write_text("41250\n")
+            (z1 / "temp").write_text("38500\n")
+            thermal = m.sample_thermal(root / "thermal")
+            self.assertTrue(thermal["available"])
+            self.assertEqual(thermal["zones_read"], 2)
+            self.assertEqual(thermal["max_temp_c"], 41.25)
+
+            proc_root = root / "proc"
+            (proc_root / "pressure").mkdir(parents=True)
+            (proc_root / "loadavg").write_text("1.25 0.90 0.50 1/200 1234\n")
+            (proc_root / "pressure" / "memory").write_text(
+                "some avg10=0.42 avg60=0.10 avg300=0.05 total=100\n"
+                "full avg10=0.08 avg60=0.02 avg300=0.01 total=20\n"
+            )
+            (proc_root / "pressure" / "cpu").write_text(
+                "some avg10=2.50 avg60=1.10 avg300=0.50 total=500\n"
+            )
+            pressure = m.sample_pressure(proc_root)
+            self.assertEqual(pressure["loadavg_1m"], 1.25)
+            self.assertEqual(pressure["psi_memory_some_avg10"], 0.42)
+            self.assertEqual(pressure["psi_memory_full_avg10"], 0.08)
+            self.assertEqual(pressure["psi_cpu_some_avg10"], 2.5)
+            self.assertEqual(m.swap_used_kib({"SwapTotal": 1000, "SwapFree": 750}), 250)
+            self.assertIsNone(m.swap_used_kib({"SwapTotal": 1000}))
+
+    def test_thermal_and_pressure_missing_graceful(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "absent"
+            self.assertEqual(m.sample_thermal(missing),
+                             {"available": False, "zones_read": 0, "max_temp_c": None})
+            pressure = m.sample_pressure(missing)
+            self.assertIsNone(pressure["loadavg_1m"])
+            self.assertIsNone(pressure["psi_memory_some_avg10"])
+
+    def test_receipt_redaction_guard(self):
+        clean = json.dumps({"work": m.WORK, "status": "synthetic_gates_passed"})
+        m.assert_receipt_redacted(clean)
+        for sample in (
+            "/home/operator/secret/report.json",
+            "/data/data/com.termux/files/home/model.gguf",
+            "Authorization: Bearer abcdef123456",
+            "https://user:pass@example.test/api",
+        ):
+            with self.subTest(sample=sample), self.assertRaisesRegex(m.Blocked, "receipt_redaction"):
+                m.assert_receipt_redacted(sample)
+
+    def test_deliver_receipt_verified_and_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "AIFT-RND-CACHE-35898-20261228T200000Z-123.json"
+            payload = (json.dumps({"work": m.WORK, "status": "synthetic_gates_passed"}) + "\n").encode()
+            receipt.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+
+            ok_calls = [
+                MagicMock(returncode=0, stdout="aift-bridge:\n"),
+                MagicMock(returncode=0, stdout=""),
+                MagicMock(returncode=0, stdout=payload),
+            ]
+            with patch.object(m.shutil, "which", return_value="/usr/bin/rclone"), \
+                 patch.object(m.subprocess, "run", side_effect=ok_calls) as run_mock:
+                result = m.deliver_receipt(receipt)
+            self.assertTrue(result["delivered"])
+            self.assertTrue(result["sha256_verified"])
+            self.assertEqual(result["local_sha256"], digest)
+            self.assertEqual(result["remote_sha256"], digest)
+            self.assertEqual(result["transport_authority"], "report_transport_only_not_remote_execution")
+            self.assertIn("--immutable", run_mock.call_args_list[1].args[0])
+
+            # Mismatched SHA-256 readback must fail closed.
+            bad_readback = [
+                MagicMock(returncode=0, stdout="aift-bridge:\n"),
+                MagicMock(returncode=0, stdout=""),
+                MagicMock(returncode=0, stdout=b"corrupted"),
+            ]
+            with patch.object(m.shutil, "which", return_value="/usr/bin/rclone"), \
+                 patch.object(m.subprocess, "run", side_effect=bad_readback):
+                with self.assertRaisesRegex(m.Blocked, "bridge_readback_sha256_mismatch"):
+                    m.deliver_receipt(receipt)
+
+            # Unconfigured remote must fail closed without creating a remote.
+            with patch.object(m.shutil, "which", return_value="/usr/bin/rclone"), \
+                 patch.object(m.subprocess, "run", return_value=MagicMock(returncode=0, stdout="other:\n")):
+                with self.assertRaisesRegex(m.Blocked, "bridge_remote_not_configured"):
+                    m.deliver_receipt(receipt)
+
+            # Invalid remote syntax rejected before invoking rclone.
+            with self.assertRaisesRegex(m.Blocked, "invalid_bridge_remote"):
+                m.deliver_receipt(receipt, remote="bad remote;rm -rf /")
 
 
 if __name__ == "__main__":
