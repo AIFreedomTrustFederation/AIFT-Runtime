@@ -84,7 +84,18 @@ production, increase swap, or proceed on a resource-starved phone.
    no UI/slot inspection, no disk-cache flag or inherited LLAMA_ARG settings.
    Runs parent+128 MiB, candidate+128 MiB, candidate+cache disabled sequentially,
    101 requests per arm (100 switches, warmup excluded from performance).
-   Same seed, greedy sampling, context, CPU settings, prompts and model.
+   Before timing, each arm checks rejection of an invalid API key and uses
+   the served model's /apply-template and /tokenize endpoints to measure all
+   101 prompts. The shared prefix must exceed half of both adjacent prompts,
+   and each discarded suffix must contain at least 256 tokens. Prompts must fit
+   with 16 generation tokens reserved. All arms must report the same tokenized
+   prompt digest. The cold control explicitly disables prompt caching and must
+   report zero cached tokens. The same seed, greedy sampling, context, CPU
+   settings, prompts and model apply to each arm.
+   Per-arm deadline checks (one hour) and bounded request timeouts limit work;
+   file hashing and cleanup are outside the arm budget. Run a second receipt
+   with `--order candidate-first` to reverse the warm arms, keeping the cold
+   arm last. Neither order alone eliminates thermal/file-cache bias.
    Synthetic labels only, no conversations, secrets, session IDs or real
    identities. A model that does not follow the labels or supply required
    timings is a failed/blocked experiment, not an acceptance pass.
@@ -94,7 +105,7 @@ production, increase swap, or proceed on a resource-starved phone.
    back; revert/remove the candidate and its isolated artifacts if desired.
 3. Existing bridge: after verifying the already configured private rclone
    remote and intended folder belong to the Federation, copy **only** the
-   generated aggregate receipt (not binary, model, key, logs or source) using
+   generated redacted receipt (not binary, model, key, logs or source) using
    the established bridge. Example if `aift-bridge:AIFT-Federation-Bridge`
    is the verified destination:
 
@@ -110,6 +121,8 @@ production, increase swap, or proceed on a resource-starved phone.
    configured bridge. No remote phone execution or current Drive delivery is
    asserted. This run is local-only until operator performs transfer.
 4. Hermes independently checks the report digest, source/build provenance,
+   the executable harness digest, prompt geometry, same tokenization across arms,
+   the per-turn synthetic hashes and metrics (not raw outputs),
    all 100 switches per arm, 50% token reduction, 20% median end-to-end
    latency improvement, all outputs equal to parent and cold controls,
    zero opposite-label disclosures, at most +128 MiB process peak RSS versus
@@ -126,6 +139,8 @@ production, increase swap, or proceed on a resource-starved phone.
 ## Verification
 
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_ai_cache_experiment.py -v`
-runs offline measurement, failure, and launch-argument tests. Standard
+runs offline measurement, geometry, cold-control, authentication,
+preflight, cleanup and launch-argument tests (mocked lifecycle, not physical
+inference). Standard
 `qa-local.sh` includes the tests. Physical runs and full repository CI are
 separate evidence. No service startup code or lockfile is changed.
